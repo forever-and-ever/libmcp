@@ -12,7 +12,7 @@ categories.workspace = true
 keywords.workspace = true
 
 [dependencies]
-libmcp = { version = "3.0.0", path = "../libmcp" }
+libmcp = { version = "3.0.1", path = "../libmcp" }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

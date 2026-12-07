@@ -11,7 +11,7 @@ keywords = ["mcp", "tooling", "ai", "json-rpc", "operations"]
 license = "Apache-2.0"
 repository = "https://github.com/forever-and-ever/libmcp"
 rust-version = "1.98.0"
-version = "3.0.0"
+version = "3.0.1"
 
 [workspace.dependencies]
 assert_matches = "1.5.0"

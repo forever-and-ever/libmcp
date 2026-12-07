@@ -273,7 +273,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libmcp"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "libmcp-derive",
  "rustix",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "libmcp-derive"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "libmcp",
  "proc-macro-crate",
@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "libmcp-testkit"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "libmcp",
  "serde",

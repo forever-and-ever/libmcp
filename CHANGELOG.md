@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 3.0.1
+
+- lock `serde_json`, `url` and `rustix` past RUSTSEC-2026-0650, RUSTSEC-2026-0649,
+  RUSTSEC-2026-0592 and RUSTSEC-2026-0486
+
 ## 3.0.0
 
 - encode porcelain completely: `render_json_porcelain` takes only the selected
