@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 3.0.0
+
 - encode porcelain completely: `render_json_porcelain` takes only the selected
   value, and bounds belong to content selection; `with_render_property` adds
   only the `render` argument, leaving content controls tool-owned

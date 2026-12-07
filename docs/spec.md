@@ -2,7 +2,7 @@
 
 ## Status
 
-This document defines the normative contract for `libmcp` `2.2.0`. Every
+This document defines the normative contract for `libmcp` `3.0.0`. Every
 library-owned `MUST` is a release gate backed by executable conformance
 evidence; consumer-owned `MUST` statements define the boundary the library
 cannot cross without domain or transport knowledge.
@@ -515,3 +515,6 @@ release.
 `2.2.0` adds the generic supervised full-MCP runtime, private effect contracts,
 session-journal restoration, readiness-gated worker rollover, and the formal
 semantics in `formal_semantics.md`.
+
+`3.0.0` makes porcelain encoding complete: tools select and bound content,
+and the renderer never truncates it.
