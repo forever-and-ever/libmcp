@@ -3,12 +3,15 @@
 use crate::{
     DispatchQueueOutcome, EffectRecovery, FrameLimit, FrameReadOutcome, FramedMessage,
     HostRejection, HostSessionKernel, LIBMCP_HANDOFF_SOCKET_ENV, LIBMCP_RELEASE_CHANNEL_ENV,
-    LIBMCP_RELEASE_GENERATION_ENV, ReleaseId, ReleaseManifest, ReplayBudget, RequestId,
-    RpcEnvelopeKind, SessionPhase, SessionStateContract, ToolCatalog, load_release,
-    parse_tool_call_meta, verify_release, write_frame,
+    LIBMCP_RELEASE_GENERATION_ENV, PendingRequest, ReleaseId, ReleaseManifest, ReplayBudget,
+    RequestId, RpcEnvelopeKind, SessionPhase, SessionStateContract, ToolCatalog, ToolName,
+    load_release, parse_tool_call_meta, verify_release, write_frame,
 };
 use serde_json::{Map, Value, json};
-use std::{collections::HashMap, ffi::OsString, io, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    collections::HashMap, ffi::OsString, io, path::PathBuf, process::Stdio, sync::Arc,
+    time::Duration,
+};
 use thiserror::Error;
 use tokio::{
     io::{AsyncWrite, BufReader},
@@ -113,10 +116,35 @@ enum Event {
     WorkerGone { token: u64, detail: String },
 }
 
+// The worker and its recovery target share one lease. Neither retirement
+// nor a gap between loss and respawn makes the executable collectible.
+#[derive(Debug)]
+struct ResidentRelease {
+    manifest: ReleaseManifest,
+    #[cfg(unix)]
+    _lease: std::fs::File,
+}
+
+impl ResidentRelease {
+    fn acquire(manifest: ReleaseManifest) -> io::Result<Arc<Self>> {
+        #[cfg(unix)]
+        let lease = {
+            let file = crate::rollout::open_owned_regular(manifest.executable())?;
+            file.try_lock_shared()?;
+            file
+        };
+        Ok(Arc::new(Self {
+            manifest,
+            #[cfg(unix)]
+            _lease: lease,
+        }))
+    }
+}
+
 #[derive(Debug)]
 struct WorkerHandle {
     token: u64,
-    release: ReleaseManifest,
+    release: Arc<ResidentRelease>,
     sender: mpsc::Sender<Vec<u8>>,
     retire: watch::Sender<()>,
     catalog: Option<ToolCatalog>,
@@ -161,11 +189,12 @@ struct Candidate {
 struct ProcessTreeOwner {
     #[cfg(unix)]
     leader: rustix::process::Pid,
+    _release: Arc<ResidentRelease>,
     armed: bool,
 }
 
 impl ProcessTreeOwner {
-    fn new(child: &Child) -> Result<Self, SupervisorError> {
+    fn new(child: &Child, release: Arc<ResidentRelease>) -> Result<Self, SupervisorError> {
         #[cfg(unix)]
         let leader = child
             .id()
@@ -177,6 +206,7 @@ impl ProcessTreeOwner {
         Ok(Self {
             #[cfg(unix)]
             leader,
+            _release: release,
             armed: true,
         })
     }
@@ -235,7 +265,8 @@ struct CallbackRoute {
 
 #[derive(Clone, Debug)]
 struct JournalEntry {
-    key: String,
+    tool: ToolName,
+    key: Value,
     frame: FramedMessage,
 }
 
@@ -244,28 +275,35 @@ struct SessionJournal {
     entries: Vec<JournalEntry>,
     bytes: usize,
     pinned: bool,
-    checkpointed: bool,
 }
 
 impl SessionJournal {
-    fn record(&mut self, key: &str, frame: FramedMessage) -> Result<(), SupervisorError> {
-        if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
-            let removed = self.entries.remove(index);
-            self.bytes = self.bytes.saturating_sub(removed.frame.payload().len());
-        }
-        let next_bytes = self
-            .bytes
-            .checked_add(frame.payload().len())
-            .ok_or_else(|| SupervisorError::Contract("session journal size overflow".to_owned()))?;
-        if self.entries.len() >= JOURNAL_MAX_ENTRIES || next_bytes > JOURNAL_MAX_BYTES {
+    fn record(
+        &mut self,
+        tool: &ToolName,
+        key: Value,
+        frame: &FramedMessage,
+    ) -> Result<(), SupervisorError> {
+        let replace = self
+            .entries
+            .iter()
+            .position(|entry| &entry.tool == tool && entry.key == key);
+        let retained = self.bytes - replace.map_or(0, |i| self.entries[i].frame.payload().len());
+        if (replace.is_none() && self.entries.len() >= JOURNAL_MAX_ENTRIES)
+            || frame.payload().len() > JOURNAL_MAX_BYTES - retained
+        {
             return Err(SupervisorError::Contract(
                 "session journal capacity exhausted".to_owned(),
             ));
         }
-        self.bytes = next_bytes;
+        if let Some(i) = replace {
+            self.entries.remove(i);
+        }
+        self.bytes = retained + frame.payload().len();
         self.entries.push(JournalEntry {
-            key: key.to_owned(),
-            frame,
+            tool: tool.clone(),
+            key,
+            frame: frame.clone(),
         });
         Ok(())
     }
@@ -286,7 +324,7 @@ struct Supervisor {
     next_internal: u64,
     next_callback: u64,
     retry_at: Option<Instant>,
-    recovery_release: ReleaseManifest,
+    recovery_release: Arc<ResidentRelease>,
     rejected_generation: Option<ReleaseId>,
     refresh_request: Option<FramedMessage>,
     events: mpsc::Sender<Event>,
@@ -310,12 +348,12 @@ impl Supervisor {
             next_internal: 0,
             next_callback: 0,
             retry_at: None,
-            recovery_release: config.initial.clone(),
+            recovery_release: ResidentRelease::acquire(config.initial)?,
             rejected_generation: None,
             refresh_request: None,
             events,
         };
-        let initial = supervisor.spawn_worker(config.initial)?;
+        let initial = supervisor.spawn_worker(Arc::clone(&supervisor.recovery_release))?;
         supervisor.active = Some(initial);
 
         let mut stdout = tokio::io::stdout();
@@ -353,8 +391,11 @@ impl Supervisor {
         }
     }
 
-    fn spawn_worker(&mut self, release: ReleaseManifest) -> Result<WorkerHandle, SupervisorError> {
-        verify_release(&release)?;
+    fn spawn_worker(
+        &mut self,
+        release: Arc<ResidentRelease>,
+    ) -> Result<WorkerHandle, SupervisorError> {
+        verify_release(&release.manifest)?;
         self.next_worker = self
             .next_worker
             .checked_add(1)
@@ -362,11 +403,11 @@ impl Supervisor {
         let token = self.next_worker;
         let (sender, receiver) = mpsc::channel(WORKER_COMMAND_CAPACITY);
         let (retire, retired) = watch::channel(());
-        let mut command = Command::new(release.executable());
+        let mut command = Command::new(release.manifest.executable());
         #[cfg(unix)]
         let _process_group = command.process_group(0);
         let child = command
-            .args(release.arguments())
+            .args(release.manifest.arguments())
             .args(&self.config.argument_overrides)
             .env_remove(LIBMCP_RELEASE_CHANNEL_ENV)
             .env_remove(LIBMCP_RELEASE_GENERATION_ENV)
@@ -376,7 +417,7 @@ impl Supervisor {
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()?;
-        let process_tree = ProcessTreeOwner::new(&child)?;
+        let process_tree = ProcessTreeOwner::new(&child, Arc::clone(&release))?;
         spawn_worker_io(
             token,
             child,
@@ -468,7 +509,7 @@ impl Supervisor {
             {
                 self.queue_or_reject(frame, stdout).await
             }
-            RpcEnvelopeKind::Request { id, ref method } => {
+            RpcEnvelopeKind::Request { ref method, .. } => {
                 let replay = self.classify_request(&frame, method);
                 if let Err(rejection) =
                     self.kernel
@@ -480,7 +521,6 @@ impl Supervisor {
                     self.handle_worker_loss_by_id(self.active_token(), &error.to_string(), stdout)
                         .await?;
                 }
-                let _ = id;
                 Ok(())
             }
             RpcEnvelopeKind::Notification { .. } => {
@@ -543,8 +583,8 @@ impl Supervisor {
                     }
                 };
                 if !has_error
-                    && let Err(error) =
-                        self.record_session_transition(completed.request().frame().clone())
+                    && !tool_failed(&frame)
+                    && let Err(error) = self.record_session_transition(completed.request())
                 {
                     self.journal.pinned = true;
                     eprintln!(
@@ -552,12 +592,12 @@ impl Supervisor {
                         self.config.server
                     );
                 }
-                let outgoing = if completed.request().method().is_initialize() {
-                    patch_initialize_response(frame.value().clone())
+                if completed.request().method().is_initialize() {
+                    let outgoing = patch_initialize_response(frame.value().clone());
+                    write_value(stdout, &outgoing, self.config.frame_limit).await?;
                 } else {
-                    frame.value().clone()
-                };
-                write_value(stdout, &outgoing, self.config.frame_limit).await?;
+                    write_frame(stdout, frame.payload(), self.config.frame_limit).await?;
+                }
                 self.try_begin_restore(stdout).await
             }
             RpcEnvelopeKind::Request { id, .. } => {
@@ -571,7 +611,6 @@ impl Supervisor {
                             .reject_candidate("candidate issued a client request", stdout)
                             .await;
                     }
-                    let _ = id;
                     return Ok(());
                 }
                 let public_id = self.next_callback_id()?;
@@ -668,15 +707,12 @@ impl Supervisor {
                 self.on_candidate_ready(catalog, stdout).await
             }
             InternalAction::RestoreJournal { index } => {
-                if has_error {
+                if has_error || tool_failed(&frame) {
                     return self
                         .reject_candidate("candidate rejected session journal", stdout)
                         .await;
                 }
-                if let Err(error) = self.continue_restore(index + 1, stdout).await {
-                    return self.reject_candidate(&error.to_string(), stdout).await;
-                }
-                Ok(())
+                self.continue_restore(index + 1, stdout).await
             }
         }
     }
@@ -691,7 +727,8 @@ impl Supervisor {
     {
         let same = match self.published_catalog.as_ref() {
             Some(active) => active.canonical_bytes()? == catalog.canonical_bytes()?,
-            None => false,
+            // The initial worker can die before publishing its first catalog.
+            None => true,
         };
         if same {
             eprintln!(
@@ -699,7 +736,7 @@ impl Supervisor {
                 self.config.server,
                 self.candidate
                     .as_ref()
-                    .map(|candidate| candidate.worker.release.generation().as_str())
+                    .map(|candidate| candidate.worker.release.manifest.generation().as_str())
                     .unwrap_or("unknown")
             );
             self.phase = RolloverPhase::Draining;
@@ -732,7 +769,7 @@ impl Supervisor {
         {
             return Ok(());
         }
-        if self.journal.pinned || self.journal.checkpointed {
+        if self.journal.pinned {
             return self
                 .reject_candidate(
                     "incumbent session state is not generically migratable",
@@ -769,7 +806,10 @@ impl Supervisor {
                 action: InternalAction::RestoreJournal { index },
             },
         );
-        self.send_worker(token, serialize(&frame)?).await
+        if let Err(error) = self.send_worker(token, serialize(&frame)?).await {
+            return self.reject_candidate(&error.to_string(), stdout).await;
+        }
+        Ok(())
     }
 
     async fn activate_candidate<W>(&mut self, stdout: &mut W) -> Result<(), SupervisorError>
@@ -791,9 +831,17 @@ impl Supervisor {
             eprintln!(
                 "libmcp: {}: activated generation {}",
                 self.config.server,
-                active.release.generation()
+                active.release.manifest.generation()
             );
         }
+        self.resume_active(stdout).await
+    }
+
+    // A catalog refresh fences dispatch. Both promotion and rollback owe it a reply.
+    async fn resume_active<W: AsyncWrite + Unpin>(
+        &mut self,
+        stdout: &mut W,
+    ) -> Result<(), SupervisorError> {
         self.phase = RolloverPhase::None;
         self.retry_at = None;
         if let Some(refresh) = self.refresh_request.take() {
@@ -816,20 +864,7 @@ impl Supervisor {
             .as_ref()
             .is_some_and(|value| value.worker.token == token)
         {
-            let purpose = self
-                .candidate
-                .as_ref()
-                .map(|value| value.purpose)
-                .unwrap_or(CandidatePurpose::Rollover);
-            if purpose == CandidatePurpose::Rollover {
-                return self.reject_candidate(detail, stdout).await;
-            }
-            self.candidate = None;
-            self.internal.retain(|_, value| value.worker != token);
-            self.phase = RolloverPhase::Recovering;
-            self.retry_at = Some(Instant::now() + RECOVERY_BACKOFF);
-            eprintln!("libmcp: {}: candidate lost: {detail}", self.config.server);
-            return Ok(());
+            return self.reject_candidate(detail, stdout).await;
         }
         self.handle_worker_loss_by_id(Some(token), detail, stdout)
             .await
@@ -861,11 +896,7 @@ impl Supervisor {
             queue_capacity: QUEUE_CAPACITY,
         });
         for rejected in outcome.rejected {
-            let response = rpc_error(
-                &rejected.request_id,
-                rejected.reason.code(),
-                rejected.reason.message(),
-            );
+            let response = rpc_error(&rejected.request_id, rejected.reason);
             write_value(stdout, &response, self.config.frame_limit).await?;
         }
         eprintln!("libmcp: {}: worker lost: {detail}", self.config.server);
@@ -878,7 +909,6 @@ impl Supervisor {
         W: AsyncWrite + Unpin,
     {
         let release = self.recovery_release.clone();
-        verify_release(&release)?;
         let worker = self.spawn_worker(release)?;
         if matches!(
             self.kernel.session_phase(),
@@ -915,8 +945,7 @@ impl Supervisor {
                 .deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            if candidate.purpose == CandidatePurpose::Rollover
-                && matches!(candidate.stage, CandidateStage::Ready)
+            if matches!(candidate.stage, CandidateStage::Ready)
                 && self.phase == RolloverPhase::AwaitingCatalogRefresh
             {
                 eprintln!(
@@ -929,13 +958,8 @@ impl Supervisor {
                 }
                 return self.try_begin_restore(stdout).await;
             }
-            let purpose = candidate.purpose;
             self.reject_candidate("candidate deadline expired", stdout)
                 .await?;
-            if purpose == CandidatePurpose::Recovery {
-                self.phase = RolloverPhase::Recovering;
-                self.retry_at = Some(Instant::now() + RECOVERY_BACKOFF);
-            }
         }
         if self.phase == RolloverPhase::Recovering
             && self.candidate.is_none()
@@ -973,13 +997,13 @@ impl Supervisor {
         let Some(active) = self.active.as_ref() else {
             return Ok(());
         };
-        if release.generation() == active.release.generation() {
+        if release.generation() == active.release.manifest.generation() {
             return Ok(());
         }
         if self.rejected_generation.as_ref() == Some(release.generation()) {
             return Ok(());
         }
-        if !release.state().accepts(active.release.state()) {
+        if !release.state().accepts(active.release.manifest.state()) {
             eprintln!(
                 "libmcp: {}: generation {} cannot read incumbent state",
                 self.config.server,
@@ -988,16 +1012,11 @@ impl Supervisor {
             self.rejected_generation = Some(release.generation().clone());
             return Ok(());
         }
-        if let Err(error) = verify_release(&release) {
-            eprintln!(
-                "libmcp: {}: candidate verification failed: {error}",
-                self.config.server
-            );
-            self.rejected_generation = Some(release.generation().clone());
-            return Ok(());
-        }
         let generation = release.generation().clone();
-        let worker = match self.spawn_worker(release) {
+        let launch = ResidentRelease::acquire(release)
+            .map_err(SupervisorError::from)
+            .and_then(|release| self.spawn_worker(release));
+        let worker = match launch {
             Ok(worker) => worker,
             Err(error) => {
                 self.rejected_generation = Some(generation);
@@ -1012,7 +1031,7 @@ impl Supervisor {
         eprintln!(
             "libmcp: {}: preparing generation {}",
             self.config.server,
-            worker.release.generation()
+            worker.release.manifest.generation()
         );
         self.candidate = Some(Candidate {
             worker,
@@ -1085,29 +1104,30 @@ impl Supervisor {
         self.send_active(serialize(&request)?).await
     }
 
-    async fn reject_candidate<W>(
+    async fn reject_candidate<W: AsyncWrite + Unpin>(
         &mut self,
         reason: &str,
         stdout: &mut W,
-    ) -> Result<(), SupervisorError>
-    where
-        W: AsyncWrite + Unpin,
-    {
-        if let Some(candidate) = self.candidate.take() {
-            if candidate.purpose == CandidatePurpose::Rollover {
-                self.rejected_generation = Some(candidate.worker.release.generation().clone());
+    ) -> Result<(), SupervisorError> {
+        let Some(candidate) = self.candidate.take() else {
+            return Ok(());
+        };
+        candidate.worker.kill();
+        self.internal
+            .retain(|_, request| request.worker != candidate.worker.token);
+        eprintln!("libmcp: {}: {reason}", self.config.server);
+        match candidate.purpose {
+            CandidatePurpose::Rollover => {
+                self.rejected_generation =
+                    Some(candidate.worker.release.manifest.generation().clone());
+                self.resume_active(stdout).await
             }
-            candidate.worker.kill();
-            self.internal
-                .retain(|_, request| request.worker != candidate.worker.token);
-            eprintln!("libmcp: {}: {reason}", self.config.server);
+            CandidatePurpose::Recovery => {
+                self.phase = RolloverPhase::Recovering;
+                self.retry_at = Some(Instant::now() + RECOVERY_BACKOFF);
+                Ok(())
+            }
         }
-        if self.active.is_some() {
-            self.phase = RolloverPhase::None;
-            self.refresh_request = None;
-            self.flush_queue(stdout).await?;
-        }
-        Ok(())
     }
 
     fn classify_request(
@@ -1158,8 +1178,11 @@ impl Supervisor {
         }
     }
 
-    fn record_session_transition(&mut self, frame: FramedMessage) -> Result<(), SupervisorError> {
-        let Some(meta) = parse_tool_call_meta(&frame, &crate::RpcMethod::tools_call()) else {
+    fn record_session_transition(
+        &mut self,
+        request: &PendingRequest,
+    ) -> Result<(), SupervisorError> {
+        let Some(meta) = request.tool_call_meta() else {
             return Ok(());
         };
         let Some(contract) = self
@@ -1170,37 +1193,30 @@ impl Supervisor {
             return Ok(());
         };
         match contract.state() {
-            SessionStateContract::Stateless => Ok(()),
+            SessionStateContract::Stateless => {}
             SessionStateContract::Journaled { key } => {
-                let key = if key.starts_with('/') {
-                    let value = frame.value().pointer(key).ok_or_else(|| {
-                        SupervisorError::Contract(format!(
-                            "session journal key pointer `{key}` is absent"
-                        ))
-                    })?;
-                    let scalar = value.as_str().map(str::to_owned).or_else(|| {
-                        (value.is_number() || value.is_boolean()).then(|| value.to_string())
-                    });
-                    scalar.ok_or_else(|| {
-                        SupervisorError::Contract(format!(
-                            "session journal key pointer `{key}` is not scalar"
-                        ))
-                    })?
+                let frame = request.frame();
+                let scalar = if key.starts_with('/') {
+                    frame
+                        .value()
+                        .pointer(key)
+                        .filter(|v| v.is_string() || v.is_number() || v.is_boolean())
+                        .ok_or_else(|| {
+                            SupervisorError::Contract(format!(
+                                "session journal key {key} must point to a scalar"
+                            ))
+                        })?
+                        .clone()
                 } else {
-                    key.clone()
+                    Value::String(key.clone())
                 };
-                self.journal
-                    .record(&format!("{}:{key}", meta.tool_name.as_str()), frame)
+                self.journal.record(&meta.tool_name, scalar, frame)?;
             }
-            SessionStateContract::Checkpointed { .. } => {
-                self.journal.checkpointed = true;
-                Ok(())
-            }
-            SessionStateContract::GenerationPinned => {
+            SessionStateContract::Checkpointed { .. } | SessionStateContract::GenerationPinned => {
                 self.journal.pinned = true;
-                Ok(())
             }
         }
+        Ok(())
     }
 
     async fn flush_queue<W>(&mut self, stdout: &mut W) -> Result<(), SupervisorError>
@@ -1384,7 +1400,7 @@ impl Supervisor {
             eprintln!("libmcp: {}: {rejection}", self.config.server);
             return Ok(());
         };
-        let response = rpc_error(id, rejection.code(), rejection.message());
+        let response = rpc_error(id, rejection);
         write_value(stdout, &response, self.config.frame_limit).await
     }
 
@@ -1600,6 +1616,15 @@ async fn kill_worker_tree(child: &mut Child, process_tree: &mut ProcessTreeOwner
     let _status = child.wait().await;
 }
 
+// A failed MCP call can be a successful JSON-RPC response.
+fn tool_failed(frame: &FramedMessage) -> bool {
+    frame
+        .value()
+        .pointer("/result/isError")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 fn parse_catalog_response(frame: &FramedMessage) -> Result<ToolCatalog, SupervisorError> {
     let result = frame
         .value()
@@ -1643,11 +1668,11 @@ fn rewrite_id(value: &Value, id: &RequestId) -> Result<Value, SupervisorError> {
     Ok(value)
 }
 
-fn rpc_error(id: &RequestId, code: i64, message: &str) -> Value {
+fn rpc_error(id: &RequestId, rejection: HostRejection) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id.to_json_value(),
-        "error": {"code": code, "message": message}
+        "error": {"code": rejection.code(), "message": rejection.message()}
     })
 }
 

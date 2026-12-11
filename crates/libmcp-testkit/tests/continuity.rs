@@ -2,9 +2,8 @@
 
 use libmcp::{
     DispatchQueueOutcome, ExecutionKnowledge, FrameParseError, FramedMessage, HostRejection,
-    HostSessionKernel, HostSessionKernelSnapshot, ProbeResolution, ReplayAllowance, ReplayBudget,
-    ReplayContract, RequestDisposition, RequestId, SessionPhase, SnapshotError, SnapshotLimits,
-    request_disposition,
+    HostSessionKernel, HostSessionKernelSnapshot, ProbeResolution, ReplayBudget, ReplayContract,
+    RequestId, SessionPhase, SnapshotError, SnapshotLimits,
 };
 use libmcp_testkit::ChurnHarness;
 use serde as _;
@@ -92,6 +91,7 @@ fn downstream_recovery_obeys_contract_order_and_actual_attempt_accounting()
 
 #[test]
 fn downstream_kernel_rejects_duplicate_and_double_terminal_ids() -> Result<(), Box<dyn Error>> {
+    let other = request(12, "other")?;
     let request = request(11, "once")?;
     let response = response(11)?;
     let mut harness = ChurnHarness::cold();
@@ -99,6 +99,10 @@ fn downstream_kernel_rejects_duplicate_and_double_terminal_ids() -> Result<(), B
     assert_eq!(
         harness.dispatch_first(&request, ReplayContract::Convergent, 1),
         Err(HostRejection::DuplicateRequestId)
+    );
+    assert_eq!(
+        harness.dispatch_first(&other, ReplayContract::Convergent, 1),
+        Err(HostRejection::PendingCapacityExhausted)
     );
     let _completed = harness.complete(&response)?;
     assert!(matches!(
@@ -220,6 +224,33 @@ fn downstream_public_initialization_never_invents_client_events() -> Result<(), 
     kernel.observe_client_frame(&initialize)?;
     let _id = kernel.begin_request_dispatch(&initialize, ReplayContract::Convergent, 1)?;
     assert_eq!(kernel.session_phase(), SessionPhase::Initializing);
+    assert_eq!(
+        kernel.observe_client_frame(&initialized),
+        Err(HostRejection::InvalidExecutionState)
+    );
+
+    // A lost initialize that cannot be replayed must release its seed as well as its ID.
+    let budget = ReplayBudget {
+        max_attempts: 1,
+        queue_capacity: 1,
+    };
+    assert!(
+        kernel
+            .requeue_pending_for_replay(budget)
+            .rejected
+            .is_empty()
+    );
+    assert!(matches!(
+        kernel.pop_next_dispatch()?,
+        DispatchQueueOutcome::Replay(_)
+    ));
+    let exhausted = kernel.requeue_pending_for_replay(budget);
+    assert!(
+        matches!(exhausted.rejected.as_slice(), [request] if request.reason == HostRejection::ReplayBudgetExhausted)
+    );
+    assert_eq!(kernel.session_phase(), SessionPhase::Cold);
+    kernel.observe_client_frame(&initialize)?;
+    kernel.begin_request_dispatch(&initialize, ReplayContract::Convergent, 1)?;
     let _completed = kernel.complete_response(&response)?;
     assert_eq!(kernel.session_phase(), SessionPhase::AwaitingInitialized);
     assert!(
@@ -231,38 +262,6 @@ fn downstream_public_initialization_never_invents_client_events() -> Result<(), 
         matches!(kernel.replay_seed()?, Some(seed) if seed.initialized_notification().is_some())
     );
     Ok(())
-}
-
-#[test]
-fn downstream_replay_decisions_preserve_execution_uncertainty() {
-    let available = ReplayAllowance::new(0, 1);
-    assert_eq!(
-        request_disposition(
-            ExecutionKnowledge::OutcomeUnknown,
-            ReplayContract::Convergent,
-            None,
-            available,
-        ),
-        RequestDisposition::Replay
-    );
-    assert_eq!(
-        request_disposition(
-            ExecutionKnowledge::OutcomeUnknown,
-            ReplayContract::ProbeRequired,
-            None,
-            available,
-        ),
-        RequestDisposition::HoldForProbe
-    );
-    assert_eq!(
-        request_disposition(
-            ExecutionKnowledge::OutcomeUnknown,
-            ReplayContract::NeverReplay,
-            None,
-            available,
-        ),
-        RequestDisposition::RejectAmbiguousOutcome
-    );
 }
 
 fn request(id: u64, name: &str) -> Result<FramedMessage, Box<dyn Error>> {

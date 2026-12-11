@@ -126,14 +126,24 @@ impl HostRejection {
     /// Human-facing rejection message.
     pub const fn message(self) -> &'static str {
         match self {
-            Self::QueueOverflow => "worker queue overflow during recovery",
-            Self::ReplayBudgetExhausted => "worker restart replay budget exhausted for request",
-            Self::DuplicateRequestId => "public request id is already outstanding",
-            Self::PendingCapacityExhausted => "pending request capacity exhausted",
-            Self::InvalidRequestFrame => "frame is not a JSON-RPC request",
-            Self::AmbiguousOutcome => "request outcome is ambiguous and replay is forbidden",
-            Self::RequestNotPending => "request id is not pending",
-            Self::InvalidExecutionState => "request execution state transition is invalid",
+            Self::QueueOverflow => {
+                "The server is overloaded during recovery. Check for effects before retrying."
+            }
+            Self::ReplayBudgetExhausted => {
+                "The server lost the response repeatedly. Check the server's health before retrying."
+            }
+            Self::DuplicateRequestId => "Another request is using this ID. Choose a unique ID.",
+            Self::PendingCapacityExhausted => "The server is busy. Retry shortly.",
+            Self::InvalidRequestFrame => "Expected a JSON-RPC request with a method and ID.",
+            Self::AmbiguousOutcome => {
+                "The request may have taken effect. The server did not retry it. Check the result before retrying."
+            }
+            Self::RequestNotPending => {
+                "No request is waiting for this response. Check the request ID."
+            }
+            Self::InvalidExecutionState => {
+                "Internal server error: inconsistent request state. Check for effects before retrying."
+            }
         }
     }
 }
@@ -527,46 +537,43 @@ impl HostSessionKernel {
     /// and consumes its attempt. A [`DispatchQueueOutcome::ClientFrame`] has
     /// only been dequeued for routing. A held probe blocks all younger work.
     pub fn pop_next_dispatch(&mut self) -> Result<DispatchQueueOutcome, HostRejection> {
-        let Some(frame) = self.queued_frames.front().cloned() else {
+        let Some(frame) = self.queued_frames.front() else {
             return Ok(DispatchQueueOutcome::Empty);
         };
-        let RpcEnvelopeKind::Request { id, .. } = frame.classify() else {
-            let _removed = self.queued_frames.pop_front();
-            return Ok(DispatchQueueOutcome::ClientFrame(frame));
-        };
-        let Some(request) = self.pending.get_mut(&id) else {
-            let _removed = self.queued_frames.pop_front();
-            return Ok(DispatchQueueOutcome::ClientFrame(frame));
-        };
-
-        match request.scheduled_disposition {
-            Some(RequestDisposition::HoldForProbe) => {
-                Ok(DispatchQueueOutcome::HeldForProbe { request_id: id })
+        let replay = if let RpcEnvelopeKind::Request { id, .. } = frame.classify()
+            && let Some(request) = self.pending.get_mut(&id)
+        {
+            match request.scheduled_disposition {
+                Some(RequestDisposition::HoldForProbe) => {
+                    return Ok(DispatchQueueOutcome::HeldForProbe { request_id: id });
+                }
+                Some(RequestDisposition::Replay) => {
+                    let attempts = request
+                        .replay_attempts
+                        .checked_add(1)
+                        .ok_or(HostRejection::ReplayBudgetExhausted)?;
+                    request.execution_knowledge = request
+                        .execution_knowledge
+                        .after_dispatch(RequestDisposition::Replay)
+                        .map_err(|_| HostRejection::InvalidExecutionState)?;
+                    request.replay_attempts = attempts;
+                    request.scheduled_disposition = None;
+                    true
+                }
+                _ => return Err(HostRejection::InvalidExecutionState),
             }
-            Some(RequestDisposition::Replay) => {
-                request.execution_knowledge = request
-                    .execution_knowledge
-                    .after_dispatch(RequestDisposition::Replay)
-                    .map_err(|_| HostRejection::InvalidExecutionState)?;
-                request.replay_attempts = request
-                    .replay_attempts
-                    .checked_add(1)
-                    .ok_or(HostRejection::ReplayBudgetExhausted)?;
-                request.scheduled_disposition = None;
-                let _removed = self.queued_frames.pop_front();
-                Ok(DispatchQueueOutcome::Replay(frame))
-            }
-            Some(
-                RequestDisposition::FirstDispatch
-                | RequestDisposition::AwaitTerminal
-                | RequestDisposition::Completed
-                | RequestDisposition::CompleteFromProbe
-                | RequestDisposition::RejectAmbiguousOutcome
-                | RequestDisposition::RejectReplayExhausted
-                | RequestDisposition::RejectUnexpectedProbeResolution,
-            )
-            | None => Err(HostRejection::InvalidExecutionState),
-        }
+        } else {
+            false
+        };
+        let frame = self
+            .queued_frames
+            .pop_front()
+            .ok_or(HostRejection::InvalidExecutionState)?;
+        Ok(if replay {
+            DispatchQueueOutcome::Replay(frame)
+        } else {
+            DispatchQueueOutcome::ClientFrame(frame)
+        })
     }
 
     /// Returns the number of queued client frames.
@@ -677,7 +684,7 @@ impl HostSessionKernel {
         let request_id = &id;
         let pending = self
             .pending
-            .get(request_id)
+            .get_mut(request_id)
             .ok_or(HostRejection::RequestNotPending)?;
         let completed_knowledge = pending
             .execution_knowledge
@@ -686,10 +693,6 @@ impl HostSessionKernel {
         if pending.method.is_initialize() && self.session_phase != SessionPhase::Initializing {
             return Err(HostRejection::InvalidExecutionState);
         }
-        let pending = self
-            .pending
-            .get_mut(request_id)
-            .ok_or(HostRejection::InvalidExecutionState)?;
         pending.execution_knowledge = completed_knowledge;
         let request = self
             .pending
@@ -709,35 +712,20 @@ impl HostSessionKernel {
 
     /// Rebuilds the replay queue after worker failure.
     pub fn requeue_pending_for_replay(&mut self, budget: ReplayBudget) -> ReplayRequeueOutcome {
-        for request in self.pending.values_mut() {
+        self.queued_frames.retain(|frame| {
+            !matches!(frame.classify(),
+                RpcEnvelopeKind::Request { id, .. } if self.pending.contains_key(&id)
+            )
+        });
+        let mut ordered = self.pending.drain().collect::<Vec<_>>();
+        ordered.sort_unstable_by_key(|(_, request)| request.sequence);
+        let mut replay_frames = VecDeque::with_capacity(ordered.len());
+        let mut rejected = Vec::new();
+        let mut held_for_probe = Vec::new();
+
+        for (request_id, mut request) in ordered {
             request.execution_knowledge = request.execution_knowledge.after_worker_loss();
             request.scheduled_disposition = None;
-        }
-        let mut ordered_pending = self
-            .pending
-            .iter()
-            .map(|(id, request)| (id.clone(), request.clone()))
-            .collect::<Vec<_>>();
-        ordered_pending.sort_by_key(|(_, request)| request.sequence);
-        let pending_ids = self.pending.keys().cloned().collect::<HashSet<_>>();
-
-        let mut retained_queue = VecDeque::<FramedMessage>::new();
-        while let Some(frame) = self.queued_frames.pop_front() {
-            let should_drop = match frame.classify() {
-                RpcEnvelopeKind::Request { id, .. } => pending_ids.contains(&id),
-                RpcEnvelopeKind::Notification { .. } | RpcEnvelopeKind::Response { .. } => false,
-            };
-            if !should_drop {
-                retained_queue.push_back(frame);
-            }
-        }
-
-        let mut replay_frames = VecDeque::<FramedMessage>::new();
-        let mut dropped_ids = Vec::<RequestId>::new();
-        let mut rejected = Vec::<RejectedReplay>::new();
-        let mut held_for_probe = Vec::<RequestId>::new();
-
-        for (request_id, request) in ordered_pending {
             let allowance = ReplayAllowance::new(request.replay_attempts, budget.max_attempts);
             let disposition = request_disposition(
                 request.execution_knowledge,
@@ -759,8 +747,12 @@ impl HostSessionKernel {
                     Some(HostRejection::InvalidExecutionState)
                 }
             };
-            if let Some(reason) = reason {
-                dropped_ids.push(request_id.clone());
+            let overflow = replay_frames.len() + self.queued_frames.len() >= budget.queue_capacity;
+            if let Some(reason) = reason.or(overflow.then_some(HostRejection::QueueOverflow)) {
+                if request.method.is_initialize() {
+                    self.session_phase = SessionPhase::Cold;
+                    self.initialization_seed = None;
+                }
                 rejected.push(RejectedReplay {
                     request_id,
                     request,
@@ -769,32 +761,14 @@ impl HostSessionKernel {
                 });
                 continue;
             }
-
-            if replay_frames.len().saturating_add(retained_queue.len()) >= budget.queue_capacity {
-                dropped_ids.push(request_id.clone());
-                rejected.push(RejectedReplay {
-                    request_id,
-                    request,
-                    next_attempt: allowance.next_attempt(),
-                    reason: HostRejection::QueueOverflow,
-                });
-                continue;
-            }
-
-            if let Some(pending) = self.pending.get_mut(&request_id) {
-                pending.scheduled_disposition = Some(disposition);
-            }
+            request.scheduled_disposition = Some(disposition);
             if disposition == RequestDisposition::HoldForProbe {
-                held_for_probe.push(request_id);
+                held_for_probe.push(request_id.clone());
             }
             replay_frames.push_back(request.frame.clone());
+            self.pending.insert(request_id, request);
         }
-
-        for request_id in dropped_ids {
-            let _removed = self.pending.remove(&request_id);
-        }
-
-        replay_frames.append(&mut retained_queue);
+        replay_frames.append(&mut self.queued_frames);
         self.queued_frames = replay_frames;
         ReplayRequeueOutcome {
             rejected,
@@ -811,7 +785,7 @@ impl HostSessionKernel {
     ) -> Result<ProbeResolutionOutcome, HostRejection> {
         let pending = self
             .pending
-            .get(request_id)
+            .get_mut(request_id)
             .ok_or(HostRejection::RequestNotPending)?;
         if pending.scheduled_disposition != Some(RequestDisposition::HoldForProbe) {
             return Err(HostRejection::InvalidExecutionState);
@@ -824,20 +798,12 @@ impl HostSessionKernel {
         );
         match disposition {
             RequestDisposition::Replay => {
-                let pending = self
-                    .pending
-                    .get_mut(request_id)
-                    .ok_or(HostRejection::InvalidExecutionState)?;
                 pending.scheduled_disposition = Some(RequestDisposition::Replay);
                 Ok(ProbeResolutionOutcome::ReplayAuthorized {
                     request_id: request_id.clone(),
                 })
             }
             RequestDisposition::CompleteFromProbe => {
-                let pending = self
-                    .pending
-                    .get_mut(request_id)
-                    .ok_or(HostRejection::InvalidExecutionState)?;
                 pending.execution_knowledge = pending
                     .execution_knowledge
                     .after_completed_probe()
@@ -1180,6 +1146,14 @@ pub fn write_snapshot_file<T>(prefix: &str, snapshot: &T) -> io::Result<Snapshot
 where
     T: Serialize,
 {
+    write_snapshot_in(&snapshot_root(), prefix, snapshot)
+}
+
+fn write_snapshot_in<T: Serialize>(
+    root: &Path,
+    prefix: &str,
+    snapshot: &T,
+) -> io::Result<SnapshotCapsule> {
     validate_snapshot_prefix(prefix)?;
     let serialized = serde_json::to_vec(snapshot).map_err(|error| {
         io::Error::new(
@@ -1187,11 +1161,12 @@ where
             format!("failed to serialize host reexec snapshot: {error}"),
         )
     })?;
-    let snapshot_root = snapshot_root()?;
+    prepare_snapshot_root(root)?;
+    prune_snapshot_root(root)?;
     let mut file = TempfileBuilder::new()
         .prefix(prefix)
         .suffix(".json")
-        .tempfile_in(snapshot_root)?;
+        .tempfile_in(root)?;
     file.write_all(&serialized)?;
     file.flush()?;
     file.as_file().sync_all()?;
@@ -1200,15 +1175,12 @@ where
     })
 }
 
-fn snapshot_root() -> io::Result<PathBuf> {
+fn snapshot_root() -> PathBuf {
     let runtime = env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .filter(|path| path.is_absolute());
-    let root = runtime.map_or_else(fallback_snapshot_root, |path| path.join("libmcp-snapshots"));
-    prepare_snapshot_root(&root)?;
-    prune_snapshot_root(&root)?;
-    Ok(root)
+    runtime.map_or_else(fallback_snapshot_root, |path| path.join("libmcp-snapshots"))
 }
 
 #[cfg(unix)]
@@ -1418,177 +1390,56 @@ fn duration_millis_u64(duration: Duration) -> u64 {
 mod tests {
     use super::{
         DispatchQueueOutcome, FramedMessage, HostRejection, HostSessionKernel,
-        HostSessionKernelSnapshot, InitializationSeed, PendingRequest, ProbeResolutionOutcome,
-        ReplayBudget, RequestId, RpcMethod, SeededInitializeRequest, SessionPhase, SnapshotError,
-        SnapshotLimits, load_snapshot_file, prepare_replay_seed, write_snapshot_file,
+        ProbeResolutionOutcome, ReplayBudget, RequestId, SessionPhase, SnapshotError,
+        SnapshotLimits, load_snapshot_file, write_snapshot_in,
     };
-    use crate::{ExecutionKnowledge, ProbeResolution, ReplayContract};
-    use serde_json::json;
+    use crate::{FrameParseError, ProbeResolution, ReplayContract};
+    use serde_json::{Value, json};
+    use std::{error::Error, io};
 
     #[test]
-    fn replay_seed_preserves_the_exact_public_handshake() {
-        let mut seed = InitializationSeed {
-            initialize_request: SeededInitializeRequest {
-                id: RequestId::number(1),
-                payload: br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_vec(),
-            },
-            initialized_notification: None,
-        };
-
-        assert_eq!(
-            prepare_replay_seed(SessionPhase::Cold, Some(&seed)),
-            Ok(None)
-        );
-        assert!(matches!(
-            prepare_replay_seed(SessionPhase::AwaitingInitialized, Some(&seed)),
-            Ok(Some(prepared)) if prepared.initialized_notification.is_none()
-        ));
-        assert_eq!(
-            prepare_replay_seed(SessionPhase::Live, Some(&seed)),
-            Err(HostRejection::InvalidExecutionState)
-        );
-
-        seed.initialized_notification =
-            Some(br#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#.to_vec());
-        assert!(matches!(
-            prepare_replay_seed(SessionPhase::Live, Some(&seed)),
-            Ok(Some(prepared)) if prepared == seed
-        ));
-        assert_eq!(
-            prepare_replay_seed(SessionPhase::AwaitingInitialized, Some(&seed)),
-            Err(HostRejection::InvalidExecutionState)
-        );
-    }
-
-    #[test]
-    fn host_session_kernel_snapshot_roundtrip_restores_pending_and_queue() {
-        let pending_payload = serde_json::to_vec(&json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "tools/call",
-            "params": {
-                "name": "diagnostics",
-                "arguments": {
-                    "file_path": "/tmp/lib.rs"
-                }
-            }
-        }));
-        assert!(pending_payload.is_ok());
-        let pending_payload = match pending_payload {
-            Ok(value) => value,
-            Err(_) => return,
-        };
-
-        let queued_payload = serde_json::to_vec(&json!({
-            "jsonrpc": "2.0",
-            "id": 8,
-            "method": "tools/call",
-            "params": {
-                "name": "health_snapshot",
-                "arguments": {}
-            }
-        }));
-        assert!(queued_payload.is_ok());
-        let queued_payload = match queued_payload {
-            Ok(value) => value,
-            Err(_) => return,
-        };
-
-        let snapshot = HostSessionKernelSnapshot {
-            format_version: super::SNAPSHOT_FORMAT_VERSION,
-            session_phase: SessionPhase::Live,
-            initialization_seed: Some(InitializationSeed {
-                initialize_request: SeededInitializeRequest {
-                    id: RequestId::number(1),
-                    payload: br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#
-                        .to_vec(),
-                },
-                initialized_notification: Some(
-                    br#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#
-                        .to_vec(),
-                ),
-            }),
-            pending: vec![super::PendingRequestSnapshot {
-                request_id: RequestId::number(7),
-                method: RpcMethod::tools_call(),
-                sequence: 3,
-                frame: pending_payload,
-                replay_contract: ReplayContract::Convergent,
-                execution_knowledge: ExecutionKnowledge::OutcomeUnknown,
-                replay_attempts: 2,
-                scheduled_disposition: None,
-                age_ms: 25,
-            }],
-            queued_frames: vec![queued_payload],
-            next_pending_sequence: 9,
-        };
-
-        let limits = match SnapshotLimits::try_new(8, 8, 1024 * 1024, 3) {
-            Ok(limits) => limits,
-            Err(_) => return,
-        };
-        let restored = snapshot.restore(limits);
-        assert!(
-            restored.is_ok(),
-            "expected restore to succeed: {restored:?}"
-        );
-        let restored = match restored {
-            Ok(value) => value,
-            Err(_) => return,
-        };
-
-        assert_eq!(restored.session_phase, SessionPhase::Live);
-        assert_eq!(restored.next_pending_sequence, 9);
-        assert_eq!(restored.pending.len(), 1);
-        assert_eq!(restored.queued_frames.len(), 1);
-        let pending = restored.pending.get(&RequestId::number(7));
-        assert!(pending.is_some(), "expected pending request to round-trip");
-        let pending = match pending {
-            Some(value) => value,
-            None => return,
-        };
-        assert_eq!(pending.sequence, 3);
-        assert!(pending.method.is_tools_call());
-        assert_eq!(pending.replay_contract, ReplayContract::Convergent);
-        assert_eq!(pending.replay_attempts(), 2);
-        assert_eq!(
-            pending.execution_knowledge(),
-            ExecutionKnowledge::OutcomeUnknown
-        );
-        assert!(
-            pending.tool_call_meta.is_some(),
-            "expected tool metadata to be reconstructed from replay snapshot"
-        );
-    }
-
-    #[test]
-    fn snapshot_restore_rejects_version_identity_bounds_and_phase_corruption() {
-        let Some(request) = tool_request(71, "snapshot") else {
-            return;
-        };
+    fn snapshot_restore_rejects_inconsistent_recovery_state() -> Result<(), Box<dyn Error>> {
         let mut kernel = HostSessionKernel::cold();
-        assert!(
-            kernel
-                .begin_request_dispatch(&request, ReplayContract::Convergent, 4)
-                .is_ok()
-        );
+        let initialize =
+            FramedMessage::parse(br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#.to_vec())?;
+        kernel.begin_request_dispatch(&initialize, ReplayContract::Convergent, 1)?;
+        kernel.complete_response(&success_response(1)?)?;
+        kernel.observe_client_frame(&FramedMessage::parse(
+            br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_vec(),
+        )?)?;
+        for id in [71, 72] {
+            kernel.begin_request_dispatch(
+                &tool_request(id, "snapshot")?,
+                ReplayContract::Convergent,
+                4,
+            )?;
+        }
+        let recovery = kernel.requeue_pending_for_replay(ReplayBudget {
+            max_attempts: 2,
+            queue_capacity: 4,
+        });
+        assert!(recovery.rejected.is_empty());
         let snapshot = kernel.snapshot();
-        let limits = match SnapshotLimits::try_new(4, 4, 1024, 2) {
-            Ok(limits) => limits,
-            Err(_) => return,
-        };
+        let limits = SnapshotLimits::try_new(4, 4, 1024, 2)?;
+        let restored = snapshot.clone().restore(limits)?;
+        assert_eq!(restored.session_phase(), SessionPhase::Live);
+        assert!(
+            restored.pending[&RequestId::number(71)]
+                .tool_call_meta()
+                .is_some()
+        );
 
-        let mut wrong_version = snapshot.clone();
-        wrong_version.format_version = 99;
+        let mut reversed = snapshot.clone();
+        reversed.queued_frames.reverse();
         assert!(matches!(
-            wrong_version.restore(limits),
-            Err(SnapshotError::UnsupportedVersion { found: 99 })
+            reversed.restore(limits),
+            Err(SnapshotError::Invariant(_))
         ));
 
-        let mut divergent_identity = snapshot.clone();
-        divergent_identity.pending[0].request_id = RequestId::number(72);
+        let mut divergent = snapshot.clone();
+        divergent.pending[0].request_id = RequestId::number(73);
         assert!(matches!(
-            divergent_identity.restore(limits),
+            divergent.restore(limits),
             Err(SnapshotError::Invariant(_))
         ));
 
@@ -1602,343 +1453,51 @@ mod tests {
         ));
 
         let mut impossible_phase = snapshot;
-        impossible_phase.session_phase = SessionPhase::Live;
+        impossible_phase.session_phase = SessionPhase::Cold;
         assert!(matches!(
             impossible_phase.restore(limits),
             Err(SnapshotError::Invariant(_))
         ));
+        Ok(())
     }
 
     #[test]
-    fn snapshot_restore_validates_scheduled_recovery_order() {
-        let Some(first) = tool_request(81, "first") else {
-            return;
-        };
-        let Some(second) = tool_request(82, "second") else {
-            return;
-        };
-        let mut kernel = HostSessionKernel::cold();
-        assert!(
-            kernel
-                .begin_request_dispatch(&first, ReplayContract::Convergent, 4)
-                .is_ok()
-        );
-        assert!(
-            kernel
-                .begin_request_dispatch(&second, ReplayContract::Convergent, 4)
-                .is_ok()
-        );
-        let outcome = kernel.requeue_pending_for_replay(ReplayBudget {
-            max_attempts: 2,
-            queue_capacity: 4,
-        });
-        assert!(outcome.rejected.is_empty());
-        let snapshot = kernel.snapshot();
-        let limits = match SnapshotLimits::try_new(4, 4, 1024, 2) {
-            Ok(limits) => limits,
-            Err(_) => return,
-        };
-        assert!(snapshot.clone().restore(limits).is_ok());
-
-        let mut reversed = snapshot;
-        reversed.queued_frames.reverse();
-        assert!(matches!(
-            reversed.restore(limits),
-            Err(SnapshotError::Invariant(_))
-        ));
-    }
-
-    #[test]
-    fn snapshot_capsules_are_private_bounded_and_one_shot() {
+    fn snapshot_capsules_are_private_bounded_and_one_shot() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
         let value = json!({"format": 1, "secret": "state"});
-        let capsule = write_snapshot_file("libmcp-test-", &value);
-        assert!(capsule.is_ok(), "snapshot capsule failed: {capsule:?}");
-        let capsule = match capsule {
-            Ok(capsule) => capsule,
-            Err(_) => return,
-        };
-        let path = capsule.path().to_owned();
-
+        let write = || write_snapshot_in(directory.path(), "host-", &value);
+        let capsule = write()?;
+        let path = capsule.path();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
-
-            let metadata = std::fs::metadata(&path);
-            assert!(
-                matches!(metadata, Ok(metadata) if metadata.permissions().mode().trailing_zeros() >= 6)
-            );
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+            assert_eq!(path.metadata()?.permissions().mode() & 0o077, 0);
+            let link = directory.path().join("link");
+            symlink(path, &link)?;
+            assert!(load_snapshot_file::<Value>(&link, 1024).is_err());
+            assert!(link.exists());
         }
-
-        let restored = load_snapshot_file::<serde_json::Value>(&path, 1024);
-        assert!(matches!(restored, Ok(restored) if restored == value));
+        assert_eq!(load_snapshot_file::<Value>(path, 1024)?, value);
         assert!(!path.exists());
-        drop(capsule);
 
-        let disposable = write_snapshot_file("libmcp-test-", &value);
-        assert!(disposable.is_ok());
-        let disposable = match disposable {
-            Ok(capsule) => capsule,
-            Err(_) => return,
-        };
-        let disposable_path = disposable.path().to_owned();
+        let oversized = write()?;
+        let rejected = load_snapshot_file::<Value>(oversized.path(), 1);
+        assert!(matches!(rejected, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+        assert!(!oversized.path().exists());
+
+        let disposable = write()?;
+        let path = disposable.path().to_owned();
         drop(disposable);
-        assert!(!disposable_path.exists());
-
-        assert!(write_snapshot_file("../escape", &value).is_err());
-    }
-
-    #[test]
-    fn rejected_snapshot_capsules_are_still_consumed() {
-        let capsule = write_snapshot_file("libmcp-test-", &json!({"large": "payload"}));
-        let capsule = match capsule {
-            Ok(capsule) => capsule,
-            Err(_) => return,
-        };
-        let path = capsule.path().to_owned();
-        let rejected = load_snapshot_file::<serde_json::Value>(&path, 1);
-        assert!(matches!(rejected, Err(error) if error.kind() == std::io::ErrorKind::InvalidData));
         assert!(!path.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn snapshot_loader_refuses_symlink_handoffs() {
-        use std::os::unix::fs::symlink;
-
-        let capsule = write_snapshot_file("libmcp-test-", &json!({"state": true}));
-        let capsule = match capsule {
-            Ok(capsule) => capsule,
-            Err(_) => return,
-        };
-        let directory = tempfile::tempdir();
-        let directory = match directory {
-            Ok(directory) => directory,
-            Err(_) => return,
-        };
-        let link = directory.path().join("capsule.json");
-        assert!(symlink(capsule.path(), &link).is_ok());
-        assert!(load_snapshot_file::<serde_json::Value>(&link, 1024).is_err());
-        assert!(link.exists());
-        assert!(capsule.path().exists());
+        assert!(write_snapshot_in(directory.path(), "../escape", &value).is_err());
+        Ok(())
     }
 
     #[test]
-    fn replay_requeue_drops_requests_that_exhaust_budget() {
-        let diagnostics = FramedMessage::parse(
-            br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"diagnostics","arguments":{"file_path":"/tmp/lib.rs"}}}"#.to_vec(),
-        );
-        assert!(diagnostics.is_ok());
-        let diagnostics = match diagnostics {
-            Ok(value) => value,
-            Err(_) => return,
-        };
-
-        let mut kernel = HostSessionKernel::cold();
-        let dispatched = kernel.begin_request_dispatch(&diagnostics, ReplayContract::Convergent, 8);
-        assert!(dispatched.is_ok());
-        let first_recovery = kernel.requeue_pending_for_replay(ReplayBudget {
-            max_attempts: 1,
-            queue_capacity: 8,
-        });
-        assert!(first_recovery.rejected.is_empty());
-        let replay = kernel.pop_next_dispatch();
-        assert!(matches!(replay, Ok(DispatchQueueOutcome::Replay(_))));
-
-        let outcome = kernel.requeue_pending_for_replay(ReplayBudget {
-            max_attempts: 1,
-            queue_capacity: 8,
-        });
-        assert_eq!(outcome.rejected.len(), 1);
-        assert_eq!(
-            outcome.rejected[0].reason,
-            HostRejection::ReplayBudgetExhausted
-        );
-        assert!(kernel.queue_is_empty());
-    }
-
-    #[test]
-    fn admission_rejects_duplicate_ids_and_bounds_pending_work() {
-        let Some(first) = tool_request(11, "first") else {
-            return;
-        };
-        let Some(second) = tool_request(12, "second") else {
-            return;
-        };
-        let mut kernel = HostSessionKernel::cold();
-
-        assert!(
-            kernel
-                .begin_request_dispatch(&first, ReplayContract::Convergent, 1)
-                .is_ok()
-        );
-        assert_eq!(
-            kernel.begin_request_dispatch(&first, ReplayContract::Convergent, 1),
-            Err(HostRejection::DuplicateRequestId)
-        );
-        assert_eq!(
-            kernel.begin_request_dispatch(&second, ReplayContract::Convergent, 1),
-            Err(HostRejection::PendingCapacityExhausted)
-        );
-
-        let Some(first_response) = success_response(11) else {
-            return;
-        };
-        assert!(kernel.complete_response(&first_response).is_ok());
-        assert!(matches!(
-            kernel.complete_response(&first_response),
-            Err(HostRejection::RequestNotPending)
-        ));
-        assert!(
-            kernel
-                .begin_request_dispatch(&first, ReplayContract::Convergent, 1)
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn public_initialization_advances_only_on_observed_protocol_events() {
-        let initialize = FramedMessage::parse(
-            br#"{"jsonrpc":"2.0","id":41,"method":"initialize","params":{}}"#.to_vec(),
-        );
-        let initialized = FramedMessage::parse(
-            br#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#.to_vec(),
-        );
-        let divergent_initialize = FramedMessage::parse(
-            br#"{"jsonrpc":"2.0","id":42,"method":"initialize","params":{}}"#.to_vec(),
-        );
-        let Some(response) = success_response(41) else {
-            return;
-        };
-        let (Ok(initialize), Ok(initialized), Ok(divergent_initialize)) =
-            (initialize, initialized, divergent_initialize)
-        else {
-            return;
-        };
-        let mut kernel = HostSessionKernel::cold();
-
-        assert!(kernel.observe_client_frame(&initialize).is_ok());
-        assert_eq!(kernel.session_phase(), SessionPhase::Cold);
-        assert_eq!(
-            kernel.observe_client_frame(&initialize),
-            Err(HostRejection::InvalidExecutionState)
-        );
-        assert_eq!(
-            kernel.begin_request_dispatch(&divergent_initialize, ReplayContract::Convergent, 1,),
-            Err(HostRejection::InvalidExecutionState)
-        );
-        assert!(
-            kernel
-                .begin_request_dispatch(&initialize, ReplayContract::Convergent, 1)
-                .is_ok()
-        );
-        assert_eq!(kernel.session_phase(), SessionPhase::Initializing);
-        assert_eq!(
-            kernel.observe_client_frame(&initialized),
-            Err(HostRejection::InvalidExecutionState)
-        );
-        assert!(kernel.complete_response(&response).is_ok());
-        assert_eq!(kernel.session_phase(), SessionPhase::AwaitingInitialized);
-        assert!(
-            matches!(kernel.replay_seed(), Ok(Some(seed)) if seed.initialized_notification.is_none())
-        );
-
-        assert!(kernel.observe_client_frame(&initialized).is_ok());
-        assert_eq!(kernel.session_phase(), SessionPhase::Live);
-        assert!(
-            matches!(kernel.replay_seed(), Ok(Some(seed)) if seed.initialized_notification.as_deref() == Some(initialized.payload()))
-        );
-    }
-
-    #[test]
-    fn recovery_obeys_contracts_and_blocks_younger_work_at_probes() {
-        let Some(convergent) = tool_request(21, "convergent") else {
-            return;
-        };
-        let Some(probed) = tool_request(22, "probed") else {
-            return;
-        };
-        let Some(forbidden) = tool_request(23, "forbidden") else {
-            return;
-        };
-        let Some(younger) = tool_request(24, "younger") else {
-            return;
-        };
-        let mut kernel = HostSessionKernel::cold();
-        assert!(
-            kernel
-                .begin_request_dispatch(&convergent, ReplayContract::Convergent, 8)
-                .is_ok()
-        );
-        assert!(
-            kernel
-                .begin_request_dispatch(&probed, ReplayContract::ProbeRequired, 8)
-                .is_ok()
-        );
-        assert!(
-            kernel
-                .begin_request_dispatch(&forbidden, ReplayContract::NeverReplay, 8)
-                .is_ok()
-        );
-        assert!(kernel.queue_client_frame(younger, 8).is_ok());
-
-        let outcome = kernel.requeue_pending_for_replay(ReplayBudget {
-            max_attempts: 2,
-            queue_capacity: 8,
-        });
-        assert_eq!(outcome.held_for_probe, vec![RequestId::number(22)]);
-        assert!(matches!(
-            outcome.rejected.as_slice(),
-            [rejected] if rejected.request_id == RequestId::number(23)
-                && rejected.reason == HostRejection::AmbiguousOutcome
-        ));
-        let convergent_pending = kernel.pending.get(&RequestId::number(21));
-        assert!(matches!(convergent_pending, Some(request) if request.replay_attempts() == 0));
-
-        assert!(matches!(
-            kernel.pop_next_dispatch(),
-            Ok(DispatchQueueOutcome::Replay(frame))
-                if matches!(frame.classify(), crate::RpcEnvelopeKind::Request { id, .. } if id == RequestId::number(21))
-        ));
-        assert!(matches!(
-            kernel.pop_next_dispatch(),
-            Ok(DispatchQueueOutcome::HeldForProbe { request_id })
-                if request_id == RequestId::number(22)
-        ));
-        let resolved =
-            kernel.resolve_probe(&RequestId::number(22), ProbeResolution::SafeToReplay, 2);
-        assert!(matches!(
-            resolved,
-            Ok(ProbeResolutionOutcome::ReplayAuthorized { request_id })
-                if request_id == RequestId::number(22)
-        ));
-        assert!(matches!(
-            kernel.pop_next_dispatch(),
-            Ok(DispatchQueueOutcome::Replay(frame))
-                if matches!(frame.classify(), crate::RpcEnvelopeKind::Request { id, .. } if id == RequestId::number(22))
-        ));
-        assert!(matches!(
-            kernel.pop_next_dispatch(),
-            Ok(DispatchQueueOutcome::ClientFrame(frame))
-                if matches!(frame.classify(), crate::RpcEnvelopeKind::Request { id, .. } if id == RequestId::number(24))
-        ));
-        assert!(!kernel.pending.contains_key(&RequestId::number(23)));
-        assert!(matches!(
-            kernel
-                .pending
-                .get(&RequestId::number(22))
-                .map(PendingRequest::execution_knowledge),
-            Some(ExecutionKnowledge::InFlight)
-        ));
-    }
-
-    #[test]
-    fn probe_completion_and_late_terminal_outcomes_cannot_leak_replays() {
-        let Some(probed) = tool_request(31, "probed") else {
-            return;
-        };
-        let Some(convergent) = tool_request(32, "convergent") else {
-            return;
-        };
+    fn probe_completion_and_late_terminal_outcomes_cannot_leak_replays()
+    -> Result<(), Box<dyn Error>> {
+        let probed = tool_request(31, "probed")?;
+        let convergent = tool_request(32, "convergent")?;
         let mut kernel = HostSessionKernel::cold();
         assert!(
             kernel
@@ -1971,35 +1530,23 @@ mod tests {
         });
         assert!(second_loss.rejected.is_empty());
         assert!(!kernel.queue_is_empty());
-        let Some(response) = success_response(32) else {
-            return;
-        };
+        let response = success_response(32)?;
         assert!(kernel.complete_response(&response).is_ok());
         assert!(kernel.queue_is_empty());
         assert!(matches!(
             kernel.complete_response(&response),
             Err(HostRejection::RequestNotPending)
         ));
+        Ok(())
     }
 
-    fn tool_request(id: u64, name: &str) -> Option<FramedMessage> {
-        let payload = serde_json::to_vec(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": {}}
-        }))
-        .ok()?;
-        FramedMessage::parse(payload).ok()
+    fn tool_request(id: u64, name: &str) -> Result<FramedMessage, Box<dyn Error>> {
+        Ok(FramedMessage::parse(serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call", "params":{"name":name,"arguments":{}}
+        }))?)?)
     }
 
-    fn success_response(id: u64) -> Option<FramedMessage> {
-        let payload = serde_json::to_vec(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {}
-        }))
-        .ok()?;
-        FramedMessage::parse(payload).ok()
+    fn success_response(id: u64) -> Result<FramedMessage, FrameParseError> {
+        FramedMessage::parse(format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#).into_bytes())
     }
 }

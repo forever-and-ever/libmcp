@@ -928,7 +928,7 @@ fn read_private_regular(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(unix)]
-fn open_owned_regular(path: &Path) -> io::Result<File> {
+pub(crate) fn open_owned_regular(path: &Path) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags, open};
 
     let descriptor = open(

@@ -30,6 +30,7 @@ fn successor_hydrates_before_the_incumbent_relinquishes() -> io::Result<()> {
     let child = fixture.root.path().join("child");
     let status = Command::new(binary())
         .arg("parent")
+        .env("XDG_RUNTIME_DIR", fixture.root.path())
         .env(LIBMCP_RELEASE_CHANNEL_ENV, &fixture.channel)
         .env(LIBMCP_RELEASE_GENERATION_ENV, "0".repeat(64))
         .env("LIBMCP_TEST_PARENT_MARKER", &parent)
@@ -49,6 +50,7 @@ fn failed_successor_leaves_the_incumbent_authoritative() -> io::Result<()> {
     let child = fixture.root.path().join("child-failed");
     let status = Command::new(binary())
         .arg("parent")
+        .env("XDG_RUNTIME_DIR", fixture.root.path())
         .env(LIBMCP_RELEASE_CHANNEL_ENV, &fixture.channel)
         .env(LIBMCP_RELEASE_GENERATION_ENV, "0".repeat(64))
         .env("LIBMCP_TEST_PARENT_MARKER", &parent)
