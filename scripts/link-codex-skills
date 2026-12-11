@@ -9,9 +9,10 @@ install_skill() {
   local name="$1"
   local source_dir="$SOURCE_ROOT/$name"
   local dest_dir="$DEST_ROOT/$name"
-  mkdir -p "$DEST_ROOT"
-  rm -rf "$dest_dir"
-  ln -s "$source_dir" "$dest_dir"
+  mkdir -p -- "$DEST_ROOT"
+  if [[ ! -L $dest_dir || ! $dest_dir -ef $source_dir ]]; then
+    ln -sT -- "$source_dir" "$dest_dir"
+  fi
   printf 'installed skill symlink: %s -> %s\n' "$dest_dir" "$source_dir"
 }
 
