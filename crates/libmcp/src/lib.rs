@@ -13,6 +13,7 @@ pub mod effect;
 pub mod fault;
 pub mod health;
 pub mod host;
+pub mod journal;
 pub mod jsonrpc;
 pub mod normalize;
 pub mod projection;

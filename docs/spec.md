@@ -183,6 +183,25 @@ Reserved `_meta["io.libmcp/effect"]` carries these contracts. The supervisor
 removes it from the public catalog. Legacy annotations remain a conservative
 compatibility source; absent evidence, a tool is `AtMostOnce`.
 
+For a journaled selector with one shared scope, a parent sets
+`LIBMCP_SELECTION_RECEIPTS=1` on its private worker. A successful result may
+carry `_meta["io.libmcp/selection"]`: the canonical `slot`, shared argument
+`field`, resolved `scope` and alternate selector argument names (`aliases`).
+The journal key names the slot argument at `/params/arguments/<name>`. A
+receipt contains no command, credentials or environment. The public host strips
+it before returning the result.
+
+Each successful selection updates the shared scope of that tool's retained
+slots and moves the selected slot to the end. Failed calls change nothing.
+The journal admits at most 32 frames and 1 MiB in total, atomically. Recovery
+replays ordinary requests in order, before admitting new work.
+
+Catalog clients that request `_meta["io.libmcp/worker"] = true` receive the
+serving generation, its version, and any rejected successor's generation and
+failure stage. Subscribers receive a list-change notification even when the
+public tools are identical. A successful journal transition permits a retry
+after a restore refusal, not after incompatible state or a launch failure.
+
 A worker restart never authorizes request replay. A retry or recovery directive
 never overrides the replay contract. The library need not know how a
 domain-specific probe obtains evidence, but the kernel MUST require an explicit

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- restore journaled selections in their current scope without losing per-slot
+  configuration; expose rejected generation and failure stage to catalog subscribers
+
 ## 3.0.1
 
 - lock `serde_json`, `url` and `rustix` past RUSTSEC-2026-0650, RUSTSEC-2026-0649,
