@@ -7,6 +7,7 @@ use crate::{
     RequestId, RpcEnvelopeKind, SessionPhase, SessionStateContract, ToolCatalog, ToolName,
     load_release, parse_tool_call_meta, verify_release, write_frame,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap, ffi::OsString, io, path::PathBuf, process::Stdio, sync::Arc,
@@ -34,6 +35,19 @@ const CHANNEL_POLL: Duration = Duration::from_millis(500);
 const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(15);
 const CATALOG_REFRESH_GRACE: Duration = Duration::from_secs(1);
 const RECOVERY_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Set this key to true in tools/list request metadata to receive a
+/// [`WorkerIdentity`] at the same key and updates on a change of release.
+pub const WORKER_IDENTITY: &str = "io.libmcp/worker";
+
+/// The worker serving a catalog, independent of the public initialization response.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WorkerIdentity {
+    /// Immutable release generation.
+    pub generation: ReleaseId,
+    /// Version from this worker's successful initialize response, if supplied.
+    pub version: Option<String>,
+}
 
 /// Complete launch contract for one stable supervised MCP session.
 #[derive(Clone, Debug)]
@@ -148,6 +162,7 @@ struct WorkerHandle {
     sender: mpsc::Sender<Vec<u8>>,
     retire: watch::Sender<()>,
     catalog: Option<ToolCatalog>,
+    version: Option<String>,
 }
 
 impl WorkerHandle {
@@ -316,6 +331,7 @@ struct Supervisor {
     active: Option<WorkerHandle>,
     candidate: Option<Candidate>,
     published_catalog: Option<ToolCatalog>,
+    observe_worker: bool,
     internal: HashMap<RequestId, InternalRequest>,
     callbacks: HashMap<RequestId, CallbackRoute>,
     journal: SessionJournal,
@@ -340,6 +356,7 @@ impl Supervisor {
             active: None,
             candidate: None,
             published_catalog: None,
+            observe_worker: false,
             internal: HashMap::new(),
             callbacks: HashMap::new(),
             journal: SessionJournal::default(),
@@ -433,6 +450,7 @@ impl Supervisor {
             sender,
             retire,
             catalog: None,
+            version: None,
         })
     }
 
@@ -593,6 +611,9 @@ impl Supervisor {
                     );
                 }
                 if completed.request().method().is_initialize() {
+                    if let Some(active) = self.active.as_mut() {
+                        active.version = worker_version(&frame);
+                    }
                     let outgoing = patch_initialize_response(frame.value().clone());
                     write_value(stdout, &outgoing, self.config.frame_limit).await?;
                 } else {
@@ -679,6 +700,9 @@ impl Supervisor {
                         .reject_candidate("candidate rejected initialize", stdout)
                         .await;
                 }
+                if let Some(candidate) = self.candidate.as_mut() {
+                    candidate.worker.version = worker_version(&frame);
+                }
                 if self.kernel.session_phase() == SessionPhase::AwaitingInitialized {
                     return self.activate_candidate(stdout).await;
                 }
@@ -746,15 +770,11 @@ impl Supervisor {
             return self.try_begin_restore(stdout).await;
         }
 
-        let notification = json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/tools/list_changed"
-        });
         eprintln!(
             "libmcp: {}: candidate catalog changed; awaiting client refresh",
             self.config.server
         );
-        write_value(stdout, &notification, self.config.frame_limit).await?;
+        self.notify_catalog_change(stdout).await?;
         self.phase = RolloverPhase::AwaitingCatalogRefresh;
         Ok(())
     }
@@ -826,6 +846,11 @@ impl Supervisor {
             self.callbacks
                 .retain(|_, route| route.worker != incumbent.token);
             incumbent.kill();
+            // A refresh already waiting at the fence receives the new identity directly.
+            if self.observe_worker && self.refresh_request.is_none() {
+                self.notify_catalog_change(stdout).await?;
+            }
+            self.rejected_generation = None;
         }
         if let Some(active) = self.active.as_ref() {
             eprintln!(
@@ -1211,6 +1236,8 @@ impl Supervisor {
                     Value::String(key.clone())
                 };
                 self.journal.record(&meta.tool_name, scalar, frame)?;
+                // A corrected binding can replace the entry a successor refused.
+                self.rejected_generation = None;
             }
             SessionStateContract::Checkpointed { .. } | SessionStateContract::GenerationPinned => {
                 self.journal.pinned = true;
@@ -1272,8 +1299,16 @@ impl Supervisor {
         Ok(())
     }
 
-    async fn reply_catalog<W>(
+    async fn notify_catalog_change<W: AsyncWrite + Unpin>(
         &self,
+        stdout: &mut W,
+    ) -> Result<(), SupervisorError> {
+        let notification = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+        write_value(stdout, &notification, self.config.frame_limit).await
+    }
+
+    async fn reply_catalog<W>(
+        &mut self,
         request: &FramedMessage,
         stdout: &mut W,
     ) -> Result<(), SupervisorError>
@@ -1289,11 +1324,24 @@ impl Supervisor {
             .published_catalog
             .as_ref()
             .ok_or_else(|| SupervisorError::Contract("public catalog is absent".to_owned()))?;
-        let response = json!({
+        let mut response = json!({
             "jsonrpc": "2.0",
             "id": id.to_json_value(),
             "result": {"tools": catalog.public_tools()}
         });
+        if request
+            .value()
+            .pointer("/params/_meta")
+            .and_then(|meta| meta.get(WORKER_IDENTITY))
+            == Some(&Value::Bool(true))
+            && let Some(active) = &self.active
+        {
+            self.observe_worker = true;
+            response["result"]["_meta"][WORKER_IDENTITY] = serde_json::to_value(WorkerIdentity {
+                generation: active.release.manifest.generation().clone(),
+                version: active.version.clone(),
+            })?;
+        }
         write_value(stdout, &response, self.config.frame_limit).await
     }
 
@@ -1631,6 +1679,14 @@ fn parse_catalog_response(frame: &FramedMessage) -> Result<ToolCatalog, Supervis
         .get("result")
         .ok_or_else(|| SupervisorError::Contract("tools/list response has no result".to_owned()))?;
     ToolCatalog::parse(result).map_err(|error| SupervisorError::Contract(error.to_string()))
+}
+
+fn worker_version(frame: &FramedMessage) -> Option<String> {
+    frame
+        .value()
+        .pointer("/result/serverInfo/version")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 fn patch_initialize_response(mut response: Value) -> Value {
