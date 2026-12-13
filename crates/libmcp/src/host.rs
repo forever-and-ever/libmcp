@@ -522,8 +522,8 @@ impl HostSessionKernel {
         if self.queued_frames.len() >= queue_capacity {
             return Err(HostRejection::QueueOverflow);
         }
-        if let RpcEnvelopeKind::Request { id, .. } = frame.classify()
-            && (self.pending.contains_key(&id) || self.queued_request_id(&id))
+        if let RpcEnvelopeKind::Request { id, .. } = frame.envelope()
+            && self.owns_request(id)
         {
             return Err(HostRejection::DuplicateRequestId);
         }
@@ -625,7 +625,7 @@ impl HostSessionKernel {
         let RpcEnvelopeKind::Request { id, method } = frame.classify() else {
             return Err(HostRejection::InvalidRequestFrame);
         };
-        if self.pending.contains_key(&id) || self.queued_request_id(&id) {
+        if self.owns_request(&id) {
             return Err(HostRejection::DuplicateRequestId);
         }
         if self.pending.len() >= pending_capacity {
@@ -713,8 +713,8 @@ impl HostSessionKernel {
     /// Rebuilds the replay queue after worker failure.
     pub fn requeue_pending_for_replay(&mut self, budget: ReplayBudget) -> ReplayRequeueOutcome {
         self.queued_frames.retain(|frame| {
-            !matches!(frame.classify(),
-                RpcEnvelopeKind::Request { id, .. } if self.pending.contains_key(&id)
+            !matches!(frame.envelope(),
+                RpcEnvelopeKind::Request { id, .. } if self.pending.contains_key(id)
             )
         });
         let mut ordered = self.pending.drain().collect::<Vec<_>>();
@@ -833,9 +833,24 @@ impl HostSessionKernel {
         }
     }
 
+    pub(crate) fn owns_request(&self, id: &RequestId) -> bool {
+        self.pending.contains_key(id) || self.queued_request_id(id)
+    }
+
+    pub(crate) fn has_queued_method(
+        &self,
+        name: &str,
+        accepts: fn(&FramedMessage) -> bool,
+    ) -> bool {
+        self.queued_frames.iter().any(|frame| {
+        matches!(frame.envelope(), RpcEnvelopeKind::Request { method, .. } if method.as_str() == name)
+            && accepts(frame)
+    })
+    }
+
     fn queued_request_id(&self, request_id: &RequestId) -> bool {
         self.queued_frames.iter().any(|frame| {
-            matches!(frame.classify(), RpcEnvelopeKind::Request { id, .. } if &id == request_id)
+            matches!(frame.envelope(), RpcEnvelopeKind::Request { id, .. } if id == request_id)
         })
     }
 
@@ -847,9 +862,34 @@ impl HostSessionKernel {
         }
     }
 
+    /// Retire recovery work in dispatch order without granting another attempt.
+    pub(crate) fn abandon_recovery(
+        &mut self,
+    ) -> impl Iterator<Item = (RequestId, ExecutionKnowledge)> + '_ {
+        if matches!(
+            self.session_phase,
+            SessionPhase::Cold | SessionPhase::Initializing
+        ) {
+            self.session_phase = SessionPhase::Cold;
+            self.initialization_seed = None;
+        }
+        self.queued_frames.drain(..).filter_map(|frame| {
+            let RpcEnvelopeKind::Request { id, .. } = frame.classify() else {
+                return None;
+            };
+            let knowledge = self
+                .pending
+                .remove(&id)
+                .map_or(ExecutionKnowledge::NotDispatched, |request| {
+                    request.execution_knowledge
+                });
+            Some((id, knowledge))
+        })
+    }
+
     fn remove_queued_request(&mut self, request_id: &RequestId) {
         self.queued_frames.retain(|frame| {
-            !matches!(frame.classify(), RpcEnvelopeKind::Request { id, .. } if &id == request_id)
+            !matches!(frame.envelope(), RpcEnvelopeKind::Request { id, .. } if id == request_id)
         });
     }
 }

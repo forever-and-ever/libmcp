@@ -40,6 +40,9 @@ const RECOVERY_BACKOFF: Duration = Duration::from_secs(1);
 /// [`WorkerIdentity`] at the same key and updates on a change of release.
 pub const WORKER_IDENTITY: &str = "io.libmcp/worker";
 
+/// JSON-RPC code for work refused before dispatch because recovery failed.
+pub const SESSION_UNAVAILABLE_CODE: i64 = -32093;
+
 /// The worker serving a catalog, independent of the public initialization response.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct WorkerIdentity {
@@ -348,10 +351,11 @@ struct Supervisor {
     next_worker: u64,
     next_internal: u64,
     next_callback: u64,
+    // Set by a failed recovery and kept through retries until activation.
+    // A first attempt after worker loss can still serve queued requests.
     retry_at: Option<Instant>,
     recovery_release: Arc<ResidentRelease>,
     rejected_generation: Option<RejectedGeneration>,
-    refresh_request: Option<FramedMessage>,
     events: mpsc::Sender<Event>,
 }
 
@@ -375,7 +379,6 @@ impl Supervisor {
             retry_at: None,
             recovery_release: ResidentRelease::acquire(config.initial)?,
             rejected_generation: None,
-            refresh_request: None,
             events,
         };
         let initial = supervisor.spawn_worker(Arc::clone(&supervisor.recovery_release))?;
@@ -490,6 +493,20 @@ impl Supervisor {
                 return write_value(stdout, &response, self.config.frame_limit).await;
             }
         };
+        if self.retry_at.is_some() {
+            match frame.envelope() {
+                RpcEnvelopeKind::Request { id, .. } => {
+                    return write_value(stdout, &session_unavailable(id), self.config.frame_limit)
+                        .await;
+                }
+                RpcEnvelopeKind::Notification { method }
+                    if !method.is_initialized_notification() =>
+                {
+                    return Ok(());
+                }
+                RpcEnvelopeKind::Notification { .. } | RpcEnvelopeKind::Response { .. } => {}
+            }
+        }
         if let Err(rejection) = self.kernel.observe_client_frame(&frame) {
             return self.reject_client_frame(&frame, rejection, stdout).await;
         }
@@ -518,11 +535,16 @@ impl Supervisor {
             {
                 self.route_cancellation(frame, stdout).await
             }
-            RpcEnvelopeKind::Request { ref method, .. }
+            RpcEnvelopeKind::Request { ref method, ref id }
                 if method.as_str() == "tools/list" && self.published_catalog.is_some() =>
             {
+                if self.kernel.owns_request(id) {
+                    return self
+                        .reject_client_id(Some(id), HostRejection::DuplicateRequestId, stdout)
+                        .await;
+                }
                 if self.phase == RolloverPhase::AwaitingCatalogRefresh {
-                    self.refresh_request = Some(frame);
+                    self.queue_or_reject(frame, stdout).await?;
                     self.begin_drain(stdout).await
                 } else if self.gating_new_work() {
                     self.queue_or_reject(frame, stdout).await
@@ -792,6 +814,9 @@ impl Supervisor {
             self.config.server
         );
         self.notify_catalog_change(stdout).await?;
+        if self.kernel.has_queued_method("tools/list", |_| true) {
+            return self.begin_drain(stdout).await;
+        }
         self.phase = RolloverPhase::AwaitingCatalogRefresh;
         Ok(())
     }
@@ -888,8 +913,7 @@ impl Supervisor {
         let incumbent = self.active.replace(candidate.worker);
         if let Some(incumbent) = incumbent {
             incumbent.kill();
-            // A refresh already waiting at the fence receives the new identity directly.
-            if self.observe_worker && self.refresh_request.is_none() {
+            if self.needs_identity_refresh() {
                 self.notify_catalog_change(stdout).await?;
             }
             self.rejected_generation = None;
@@ -911,9 +935,6 @@ impl Supervisor {
     ) -> Result<(), SupervisorError> {
         self.phase = RolloverPhase::None;
         self.retry_at = None;
-        if let Some(refresh) = self.refresh_request.take() {
-            self.reply_catalog(&refresh, stdout).await?;
-        }
         self.flush_queue(stdout).await
     }
 
@@ -964,7 +985,6 @@ impl Supervisor {
             write_value(stdout, &response, self.config.frame_limit).await?;
         }
         eprintln!("libmcp: {}: worker lost: {detail}", self.config.server);
-        self.retry_at = Some(Instant::now());
         Ok(())
     }
 
@@ -1025,13 +1045,15 @@ impl Supervisor {
                 .retry_at
                 .is_none_or(|deadline| Instant::now() >= deadline)
         {
-            self.retry_at = None;
             if let Err(error) = self.start_recovery(stdout).await {
+                if self.active.is_some() {
+                    return Err(error);
+                }
                 eprintln!(
                     "libmcp: {}: recovery start failed: {error}",
                     self.config.server
                 );
-                self.retry_at = Some(Instant::now() + RECOVERY_BACKOFF);
+                self.fail_recovery(stdout).await?;
             }
             return Ok(());
         }
@@ -1056,7 +1078,7 @@ impl Supervisor {
             return Ok(());
         };
         if release.generation() == active.release.manifest.generation() {
-            if self.rejected_generation.take().is_some() && self.observe_worker {
+            if self.rejected_generation.take().is_some() && self.needs_identity_refresh() {
                 self.notify_catalog_change(stdout).await?;
             }
             return Ok(());
@@ -1181,7 +1203,7 @@ impl Supervisor {
         stdout: &mut W,
     ) -> Result<(), SupervisorError> {
         self.rejected_generation = Some(RejectedGeneration { generation, stage });
-        if self.observe_worker && self.refresh_request.is_none() {
+        if self.needs_identity_refresh() {
             self.notify_catalog_change(stdout).await?;
         }
         Ok(())
@@ -1221,12 +1243,25 @@ impl Supervisor {
                 .await?;
                 self.resume_active(stdout).await
             }
-            CandidatePurpose::Recovery => {
-                self.phase = RolloverPhase::Recovering;
-                self.retry_at = Some(Instant::now() + RECOVERY_BACKOFF);
-                Ok(())
-            }
+            CandidatePurpose::Recovery => self.fail_recovery(stdout).await,
         }
+    }
+
+    async fn fail_recovery<W: AsyncWrite + Unpin>(
+        &mut self,
+        stdout: &mut W,
+    ) -> Result<(), SupervisorError> {
+        self.phase = RolloverPhase::Recovering;
+        self.retry_at = Some(Instant::now() + RECOVERY_BACKOFF);
+        for (id, knowledge) in self.kernel.abandon_recovery() {
+            let response = if knowledge == crate::ExecutionKnowledge::NotDispatched {
+                session_unavailable(&id)
+            } else {
+                rpc_error(&id, HostRejection::AmbiguousOutcome)
+            };
+            write_value(stdout, &response, self.config.frame_limit).await?;
+        }
+        Ok(())
     }
 
     fn classify_request(
@@ -1365,6 +1400,14 @@ impl Supervisor {
         Ok(())
     }
 
+    fn needs_identity_refresh(&self) -> bool {
+        // An observer already waiting at the fence gets the identity in its reply.
+        self.observe_worker
+            && !self
+                .kernel
+                .has_queued_method("tools/list", requests_identity)
+    }
+
     async fn notify_catalog_change<W: AsyncWrite + Unpin>(
         &self,
         stdout: &mut W,
@@ -1395,11 +1438,7 @@ impl Supervisor {
             "id": id.to_json_value(),
             "result": {"tools": catalog.public_tools()}
         });
-        if request
-            .value()
-            .pointer("/params/_meta")
-            .and_then(|meta| meta.get(WORKER_IDENTITY))
-            == Some(&Value::Bool(true))
+        if requests_identity(request)
             && let Some(active) = &self.active
         {
             self.observe_worker = true;
@@ -1793,11 +1832,30 @@ fn rewrite_id(value: &Value, id: &RequestId) -> Result<Value, SupervisorError> {
     Ok(value)
 }
 
+fn requests_identity(request: &FramedMessage) -> bool {
+    request
+        .value()
+        .pointer("/params/_meta")
+        .and_then(|meta| meta.get(WORKER_IDENTITY))
+        == Some(&Value::Bool(true))
+}
+
 fn rpc_error(id: &RequestId, rejection: HostRejection) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id.to_json_value(),
         "error": {"code": rejection.code(), "message": rejection.message()}
+    })
+}
+
+fn session_unavailable(id: &RequestId) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id.to_json_value(),
+        "error": {
+            "code": SESSION_UNAVAILABLE_CODE,
+            "message": "The worker could not restore this session. This request was not sent. Reconnect for a fresh session or wait for recovery."
+        }
     })
 }
 

@@ -119,6 +119,14 @@ when the incumbent is idle. Expiry is not cancellation or replay authority.
 A client may withdraw an undispatched queued request. Once dispatched, the
 worker owns its outcome, even after a cancellation notification.
 
+If the incumbent is lost, the first recovery attempt may retain work in the
+bounded queue. If recovery fails, the supervisor terminates that work rather
+than keeping clients behind a broken session journal. A dispatched request
+whose outcome is unknown gets `-32094`. A request never dispatched, including
+a catalog refresh, gets `-32093`. Until activation, new requests also get
+`-32093`: reconnect for a fresh session or wait for the supervisor to restore
+the original state. No refused request runs after recovery.
+
 Stateful releases declare the epochs they can read and the single epoch they
 write. Promotion is lawful only when the successor reads the incumbent's write
 epoch; rollback applies the same rule in reverse. A process switch does not

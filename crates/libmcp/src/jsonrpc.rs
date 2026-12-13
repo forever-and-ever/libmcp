@@ -248,6 +248,10 @@ impl FramedMessage {
     pub fn classify(&self) -> RpcEnvelopeKind {
         self.envelope.clone()
     }
+
+    pub(crate) const fn envelope(&self) -> &RpcEnvelopeKind {
+        &self.envelope
+    }
 }
 
 struct DistinctJsonValue {
