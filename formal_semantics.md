@@ -358,6 +358,13 @@ In `Draining(g, h, κ)`:
 - `g` is not terminated while it owns an in-flight invocation or scoped
   obligation.
 
+If the drain deadline expires with obligations outstanding, the host destroys
+`h`, lifts the fence and returns queued work to `g` in order. The same release
+is eligible for another attempt only once `g` has no outstanding invocations
+or callbacks. A callback remains outstanding until its response is flushed to
+the originating worker. A callback opened during journal restoration blocks
+activation on the same terms.
+
 When all pre-fence invocations and generation-pinned obligations are terminal:
 
 ```text
@@ -370,7 +377,8 @@ Serving(h)
 
 If a refresh request established the fence, activation returns `h`'s public
 catalog in that response. A refresh arriving during grace-expiry draining is
-queued and answered after activation. Identical-catalog activation is silent.
+queued and answered after activation. A subscriber to worker identity also
+receives a list-change notification for an identical-catalog activation.
 Queued invocations then dispatch to `h` in sequence order. Only after activation
 and queue transfer may `g` be terminated and reaped.
 
@@ -408,8 +416,11 @@ host itself does not exit for an ordinary worker fault.
 
 ### Public Cancellation
 
-Cancellation is advisory in MCP. A cancellation notification is routed to the
-worker generation that owns the invocation. It does not change execution
+Before first dispatch, cancellation withdraws a queued invocation. Replay
+queue entries are not undispatched invocations.
+
+After dispatch, cancellation is advisory. The host routes the notification
+to the worker generation that owns the invocation. It does not change execution
 knowledge. Only a terminal worker outcome establishes completion. If the worker
 dies after cancellation, normal repetition law applies.
 

@@ -112,6 +112,13 @@ after incumbent work drains and migratable session state is restored. Candidate
 failure before activation leaves the incumbent authoritative. Client failure
 to refresh cannot retain an obsolete generation indefinitely.
 
+The drain itself is bounded. If incumbent invocations or callback replies
+remain outstanding at its deadline, the host rejects the **successor** at
+stage `drain` and reopens dispatch to the incumbent. It retries that release
+when the incumbent is idle. Expiry is not cancellation or replay authority.
+A client may withdraw an undispatched queued request. Once dispatched, the
+worker owns its outcome, even after a cancellation notification.
+
 Stateful releases declare the epochs they can read and the single epoch they
 write. Promotion is lawful only when the successor reads the incumbent's write
 epoch; rollback applies the same rule in reverse. A process switch does not

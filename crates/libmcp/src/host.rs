@@ -839,6 +839,14 @@ impl HostSessionKernel {
         })
     }
 
+    /// Withdraw only work that has never been dispatched. A pending request
+    /// can also have a queue entry: that entry owns a recovery disposition.
+    pub(crate) fn cancel_undispatched(&mut self, id: &RequestId) {
+        if !self.pending.contains_key(id) {
+            self.remove_queued_request(id);
+        }
+    }
+
     fn remove_queued_request(&mut self, request_id: &RequestId) {
         self.queued_frames.retain(|frame| {
             !matches!(frame.classify(), RpcEnvelopeKind::Request { id, .. } if &id == request_id)
