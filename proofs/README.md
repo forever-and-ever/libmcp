@@ -53,6 +53,16 @@ not establish reachability. Challenge the property with a bad edit that fails
 its postcondition. Changing the formula while keeping its label needs review.
 
 A consumer invokes this gate from its own root using the libmcp checkout
-resolved by its Cargo lock. Its manifest names its own production targets;
-`libmcp = true` imports a shared production kernel from that same revision.
+resolved by its Cargo lock. Its manifest names its own production targets. To import a
+kernel, name its owner's target and the locked Git package:
+
+```toml
+[compaction]
+dependency = "libmcp"
+```
+
+The gate takes the source and obligations together from the owner's
+`proofs.toml`, never a caller's copy of the proof or a sibling checkout.
+Other shared packages keep that manifest beside their package's `Cargo.toml`.
+Imports are direct: list each required module explicitly.
 The generated roots supply only module paths and verifier configuration.

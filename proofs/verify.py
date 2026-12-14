@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from functools import cache
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
@@ -31,7 +32,52 @@ class Target(TypedDict):
     source: str
     verify: list[str]
     translate: NotRequired[list[str]]
-    libmcp: NotRequired[bool]
+
+
+@cache
+def dependencies() -> dict[str, list[Path]]:
+    host = subprocess.check_output(
+        ["rustc", "--print", "host-tuple"], text=True
+    ).strip()
+    command = [
+        "cargo",
+        "metadata",
+        "--format-version=1",
+        "--locked",
+        "--all-features",
+        "--filter-platform",
+        host,
+    ]
+    packages = json.loads(subprocess.check_output(command))["packages"]
+    roots: dict[str, list[Path]] = {}
+    for package in packages:
+        if re.fullmatch(r"git\+.*#[0-9a-f]{40}", package["source"] or ""):
+            root = Path(package["manifest_path"]).resolve().parent
+            roots.setdefault(package["name"], []).append(root)
+    return roots
+
+
+def resolve(name: str, spec: dict) -> tuple[Path, Target]:
+    """An import selects an owner's entire target, including its obligations."""
+    root = ROOT
+    if "dependency" in spec:
+        package = spec["dependency"]
+        candidates = dependencies().get(package, [])
+        if len(candidates) != 1 or spec.keys() != {"dependency"}:
+            sys.exit(f"Expected one locked Git dependency for {name}: {package}")
+        root = candidates[0]
+        if package == "libmcp":
+            if root != HERE.parent / "crates" / "libmcp":
+                sys.exit("The proof runner and libmcp must be the same checkout")
+            root = HERE.parent
+        spec = tomllib.loads((root / "proofs.toml").read_text())[name]
+    if spec.keys() - {"source", "verify", "translate"} or not spec.get("verify"):
+        sys.exit(f"Invalid verification target: {name}")
+    return root, Target(
+        source=spec["source"],
+        verify=spec["verify"],
+        translate=spec.get("translate", []),
+    )
 
 
 def inputs(depfile: Path) -> set[Path]:
@@ -39,7 +85,7 @@ def inputs(depfile: Path) -> set[Path]:
     return {Path(p).resolve() for p in shlex.split(rule.split(": ", 1)[1])}
 
 
-def production() -> set[Path]:
+def production(roots: set[Path]) -> set[Path]:
     # Read depfiles of this Cargo invocation, never an arena-wide glob.
     command = [
         "cargo",
@@ -57,9 +103,7 @@ def production() -> set[Path]:
             if message["reason"] != "compiler-artifact" or message["profile"]["test"]:
                 continue
             manifest = Path(message["manifest_path"])
-            if not (
-                manifest.is_relative_to(ROOT) or manifest.is_relative_to(HERE.parent)
-            ):
+            if not any(manifest.is_relative_to(root) for root in roots):
                 continue
             for filename in message["filenames"]:
                 path = Path(filename)
@@ -82,30 +126,32 @@ def toolchain() -> str:
 
 
 def verify(tmp: Path) -> None:
-    targets = tomllib.loads((ROOT / "proofs.toml").read_text())
+    manifest = tomllib.loads((ROOT / "proofs.toml").read_text())
+    targets = {name: resolve(name, spec) for name, spec in manifest.items()}
     if not targets:
         sys.exit("No production proof targets")
     compiler = toolchain()
     compiled = set()
     for plain in (False, True):
-        group = {k: v for k, v in targets.items() if bool(v.get("translate")) == plain}
+        group = {
+            k: v for k, v in targets.items() if bool(v[1].get("translate")) == plain
+        }
         if group:
             compiled.update(prove(tmp, compiler, group, plain))
-    missing = compiled - production()
+    missing = compiled - production({root for root, _ in targets.values()})
     if missing:
         sys.exit(f"Verified sources absent from Cargo: {missing}")
 
 
 def prove(
-    tmp: Path, compiler: str, targets: dict[str, Target], plain: bool
+    tmp: Path, compiler: str, targets: dict[str, tuple[Path, Target]], plain: bool
 ) -> set[Path]:
     modules = {} if plain else {"history": HERE / "history.rs"}
     required = set() if plain else set(HISTORY)
     translate = []
-    for name, entry in targets.items():
-        base = HERE.parent if entry.get("libmcp") else ROOT
+    for name, (base, entry) in targets.items():
         source = (base / entry["source"]).resolve()
-        if not name.isidentifier() or name in modules or not entry["verify"]:
+        if not name.isidentifier() or name in modules:
             sys.exit(f"Invalid verification target: {name}")
         if (
             not source.is_relative_to(base)
