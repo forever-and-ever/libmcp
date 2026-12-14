@@ -145,6 +145,18 @@ pub fn record(
     request: &FramedMessage,
     response: &FramedMessage,
 ) -> io::Result<()> {
+    record_guarded(entries, key, request, response, |_, _| true)
+}
+
+/// A keyed tool may rebase session arguments only if it preserves the
+/// durable operation key of *each* transformed call of that tool.
+pub(crate) fn record_guarded(
+    entries: &mut Vec<FramedMessage>,
+    key: &str,
+    request: &FramedMessage,
+    response: &FramedMessage,
+    preserves: impl Fn(&Value, &Value) -> bool,
+) -> io::Result<()> {
     if !successful(response) {
         return Err(invalid("cannot journal a failed transition"));
     }
@@ -163,6 +175,9 @@ pub fn record(
     } else {
         request.clone()
     };
+    if !preserves(request.value(), current.value()) {
+        return Err(invalid("session call lacks stable replay authority"));
+    }
     let selected = slot(&current, key)?.cloned();
     let size = current.payload().len();
     compaction::admit(entries, current, size, MAX_BYTES, MAX_ENTRIES, |entry| {
@@ -184,6 +199,9 @@ pub fn record(
                 != Some(&selection.scope)
         {
             let rebased = selection.rebase(entry, None)?;
+            if !preserves(entry.value(), rebased.value()) {
+                return Err(invalid("session rebase changed a durable key"));
+            }
             let size = rebased.payload().len();
             return Ok(Change::Rebase(rebased, size));
         }

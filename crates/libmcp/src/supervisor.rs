@@ -1,8 +1,12 @@
 //! Stable public MCP host with disposable full-MCP business workers.
 
+mod fence;
+mod port;
 mod restore;
 
-pub use self::restore::{Restore, WorkerClock};
+use self::fence::{RolloverPhase, Route};
+use self::port::{Callback, Port, Reply};
+pub use self::restore::{Restore, Serial, Serial as WorkerClock};
 use crate::{
     DispatchQueueOutcome, EffectRecovery, FrameLimit, FrameReadOutcome, FramedMessage,
     HostRejection, HostSessionKernel, LIBMCP_HANDOFF_SOCKET_ENV, LIBMCP_RELEASE_CHANNEL_ENV,
@@ -163,7 +167,7 @@ pub fn run_supervised(config: SupervisorConfig) -> Result<(), SupervisorError> {
 enum Event {
     ClientFrame(Vec<u8>),
     ClientEnd,
-    CallbackFlushed(RequestId),
+    CallbackFlushed { token: u64, id: RequestId },
     ClientFault(io::Error),
     WorkerFrame { token: u64, payload: Vec<u8> },
     WorkerGone { token: u64, detail: String },
@@ -202,10 +206,10 @@ struct WorkerInput {
 
 #[derive(Debug)]
 struct WorkerHandle {
-    token: u64,
+    port: Port<InternalAction>,
     release: Arc<ResidentRelease>,
     sender: mpsc::Sender<WorkerInput>,
-    callbacks: HashMap<RequestId, CallbackRoute>,
+    callbacks: HashMap<RequestId, Callback<RequestId>>,
     retire: watch::Sender<()>,
     catalog: Option<ToolCatalog>,
     version: Option<String>,
@@ -304,34 +308,12 @@ impl Drop for ProcessTreeOwner {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RolloverPhase {
-    None,
-    AwaitingCatalogRefresh,
-    Draining,
-    Recovering,
-}
-
 #[derive(Debug)]
 enum InternalAction {
     ActiveCatalog,
     CandidateInitialize,
     CandidateCatalog,
     RestoreJournal(Restore),
-}
-
-#[derive(Debug)]
-struct InternalRequest {
-    worker: u64,
-    action: InternalAction,
-}
-
-#[derive(Debug)]
-enum CallbackRoute {
-    Waiting(RequestId),
-    // A mailbox send alone can race retirement. Keep the route until
-    // the response has been flushed to its worker's pipe.
-    Flushing,
 }
 
 #[derive(Debug, Default)]
@@ -348,12 +330,11 @@ struct Supervisor {
     candidate: Option<Candidate>,
     published_catalog: Option<ToolCatalog>,
     observe_worker: bool,
-    internal: HashMap<RequestId, InternalRequest>,
     journal: SessionJournal,
     phase: RolloverPhase,
     workers: WorkerClock,
-    next_internal: u64,
-    next_callback: u64,
+    next_internal: Serial,
+    next_callback: Serial,
     // Set by a failed recovery and kept through retries until activation.
     // A first attempt after worker loss can still serve queued requests.
     retry_at: Option<Instant>,
@@ -373,12 +354,11 @@ impl Supervisor {
             candidate: None,
             published_catalog: None,
             observe_worker: false,
-            internal: HashMap::new(),
             journal: SessionJournal::default(),
             phase: RolloverPhase::None,
             workers: WorkerClock::default(),
-            next_internal: 0,
-            next_callback: 0,
+            next_internal: Serial::default(),
+            next_callback: Serial::default(),
             retry_at: None,
             recovery_release: ResidentRelease::acquire(config.initial)?,
             rejected_generation: None,
@@ -410,10 +390,11 @@ impl Supervisor {
                         Event::WorkerFrame { token, payload } => {
                             supervisor.handle_worker_payload(token, payload, &mut stdout).await?;
                         }
-                        Event::CallbackFlushed(id) => {
+                        Event::CallbackFlushed { token, id } => {
                             if let Some(active) = &mut supervisor.active
-                                && active.callbacks.remove(&id).is_some()
+                                && active.callbacks.get(&id).is_some_and(|route| route.flushed(active.port.token(), token))
                             {
+                                active.callbacks.remove(&id);
                                 supervisor.try_begin_restore(&mut stdout).await?;
                             }
                         }
@@ -466,7 +447,7 @@ impl Supervisor {
             self.config.frame_limit,
         )?;
         Ok(WorkerHandle {
-            token,
+            port: Port::new(token),
             release,
             sender,
             callbacks: HashMap::new(),
@@ -513,9 +494,9 @@ impl Supervisor {
             return self.reject_client_frame(&frame, rejection, stdout).await;
         }
 
-        match frame.classify() {
+        let method = match frame.classify() {
             RpcEnvelopeKind::Response { id, .. } => {
-                self.route_callback_response(&id, frame, stdout).await
+                return self.route_callback_response(&id, frame, stdout).await;
             }
             RpcEnvelopeKind::Notification { ref method }
                 if method.is_initialized_notification() =>
@@ -530,63 +511,51 @@ impl Supervisor {
                     self.handle_worker_loss_by_id(token, &error.to_string(), stdout)
                         .await?;
                 }
-                Ok(())
+                return Ok(());
             }
             RpcEnvelopeKind::Notification { ref method }
                 if method.as_str() == "notifications/cancelled" =>
             {
-                self.route_cancellation(frame, stdout).await
+                return self.route_cancellation(frame, stdout).await;
             }
-            RpcEnvelopeKind::Request { ref method, ref id }
-                if method.as_str() == "tools/list" && self.published_catalog.is_some() =>
-            {
-                if self.kernel.owns_request(id) {
+            RpcEnvelopeKind::Request { method, .. } => Some(method),
+            RpcEnvelopeKind::Notification { .. } => None,
+        };
+        let route = self.phase.route(
+            self.active.is_some(),
+            self.published_catalog.is_some(),
+            method.as_ref().map(crate::RpcMethod::as_str),
+        );
+        match route {
+            Route::Queue => return self.queue_or_reject(frame, stdout).await,
+            Route::Refresh | Route::Catalog => {
+                if let RpcEnvelopeKind::Request { id, .. } = frame.envelope()
+                    && self.kernel.owns_request(id)
+                {
                     return self
                         .reject_client_id(Some(id), HostRejection::DuplicateRequestId, stdout)
                         .await;
                 }
-                if self.phase == RolloverPhase::AwaitingCatalogRefresh {
+                if matches!(route, Route::Refresh) {
                     self.queue_or_reject(frame, stdout).await?;
-                    self.begin_drain(stdout).await
-                } else if self.gating_new_work() {
-                    self.queue_or_reject(frame, stdout).await
-                } else {
-                    self.reply_catalog(&frame, stdout).await
+                    return self.begin_drain(stdout).await;
                 }
+                return self.reply_catalog(&frame, stdout).await;
             }
-            RpcEnvelopeKind::Request { ref method, .. }
-                if !method.is_initialize() && self.published_catalog.is_none() =>
+            Route::Worker => {}
+        }
+        if let Some(method) = method {
+            let replay = self.classify_request(&frame, &method);
+            if let Err(rejection) =
+                self.kernel
+                    .begin_request_dispatch(&frame, replay, PENDING_CAPACITY)
             {
-                self.queue_or_reject(frame, stdout).await
-            }
-            RpcEnvelopeKind::Request { .. } | RpcEnvelopeKind::Notification { .. }
-                if self.gating_new_work() || self.active.is_none() =>
-            {
-                self.queue_or_reject(frame, stdout).await
-            }
-            RpcEnvelopeKind::Request { ref method, .. } => {
-                let replay = self.classify_request(&frame, method);
-                if let Err(rejection) =
-                    self.kernel
-                        .begin_request_dispatch(&frame, replay, PENDING_CAPACITY)
-                {
-                    return self.reject_client_frame(&frame, rejection, stdout).await;
-                }
-                if let Err(error) = self.send_active(frame.payload().to_vec()).await {
-                    self.handle_worker_loss_by_id(self.active_token(), &error.to_string(), stdout)
-                        .await?;
-                }
-                Ok(())
-            }
-            RpcEnvelopeKind::Notification { .. } => {
-                let token = self.active_token();
-                if let Err(error) = self.send_active(frame.payload().to_vec()).await {
-                    self.handle_worker_loss_by_id(token, &error.to_string(), stdout)
-                        .await?;
-                }
-                Ok(())
+                return self.reject_client_frame(&frame, rejection, stdout).await;
             }
         }
+        self.send_active_or_recover(frame.payload().to_vec(), stdout)
+            .await?;
+        Ok(())
     }
 
     async fn handle_worker_payload<W>(
@@ -605,7 +574,7 @@ impl Supervisor {
                 if self
                     .candidate
                     .as_ref()
-                    .is_some_and(|candidate| candidate.worker.token == token)
+                    .is_some_and(|candidate| candidate.worker.port.token() == token)
                 {
                     return self.reject_candidate(&detail, stdout).await;
                 }
@@ -616,18 +585,31 @@ impl Supervisor {
         };
         match frame.classify() {
             RpcEnvelopeKind::Response { ref id, has_error } => {
-                if let Some(internal) = self.internal.remove(id) {
-                    if internal.worker != token {
-                        return Err(SupervisorError::Contract(
-                            "internal response crossed worker generations".to_owned(),
-                        ));
-                    }
-                    return self
-                        .handle_internal_response(internal, frame, has_error, stdout)
-                        .await;
-                }
-                if self.active_token() != Some(token) {
+                let active = self.active_token();
+                let Some(worker) = self.worker_mut(token) else {
                     return Ok(());
+                };
+                let key = match id {
+                    RequestId::Text(value) => Some(value.as_str()),
+                    RequestId::Number(_) => None,
+                };
+                match worker.port.receive(token, active, key) {
+                    Reply::Ignore => return Ok(()),
+                    Reply::Invalid => {
+                        return self
+                            .handle_worker_loss(
+                                token,
+                                "unexpected reply during catalog discovery",
+                                stdout,
+                            )
+                            .await;
+                    }
+                    Reply::Private(action) => {
+                        return self
+                            .handle_internal_response(token, action, frame, has_error, stdout)
+                            .await;
+                    }
+                    Reply::Public => {}
                 }
                 let completed = match self.kernel.complete_response(&frame) {
                     Ok(completed) => completed,
@@ -665,12 +647,15 @@ impl Supervisor {
             }
             RpcEnvelopeKind::Request { id, .. } => {
                 let public_id = self.next_callback_id()?;
-                let Some(active) = self.active.as_mut().filter(|worker| worker.token == token)
+                let Some(active) = self
+                    .active
+                    .as_mut()
+                    .filter(|worker| worker.port.token() == token)
                 else {
                     if self
                         .candidate
                         .as_ref()
-                        .is_some_and(|candidate| candidate.worker.token == token)
+                        .is_some_and(|candidate| candidate.worker.port.token() == token)
                     {
                         return self
                             .reject_candidate("candidate issued a client request", stdout)
@@ -685,9 +670,7 @@ impl Supervisor {
                     return Ok(());
                 }
                 let rewritten = rewrite_id(frame.value(), &public_id)?;
-                let _previous = active
-                    .callbacks
-                    .insert(public_id, CallbackRoute::Waiting(id));
+                let _previous = active.callbacks.insert(public_id, Callback::Waiting(id));
                 write_value(stdout, &rewritten, self.config.frame_limit).await
             }
             RpcEnvelopeKind::Notification { .. } => {
@@ -701,7 +684,8 @@ impl Supervisor {
 
     async fn handle_internal_response<W>(
         &mut self,
-        internal: InternalRequest,
+        token: u64,
+        action: InternalAction,
         frame: FramedMessage,
         has_error: bool,
         stdout: &mut W,
@@ -709,12 +693,12 @@ impl Supervisor {
     where
         W: AsyncWrite + Unpin,
     {
-        match internal.action {
+        match action {
             InternalAction::ActiveCatalog => {
                 if has_error {
                     return self
                         .handle_worker_loss_by_id(
-                            Some(internal.worker),
+                            Some(token),
                             "active worker rejected tools/list",
                             stdout,
                         )
@@ -724,11 +708,7 @@ impl Supervisor {
                     Ok(catalog) => catalog,
                     Err(error) => {
                         return self
-                            .handle_worker_loss_by_id(
-                                Some(internal.worker),
-                                &error.to_string(),
-                                stdout,
-                            )
+                            .handle_worker_loss_by_id(Some(token), &error.to_string(), stdout)
                             .await;
                     }
                 };
@@ -750,7 +730,7 @@ impl Supervisor {
                 }
                 if self.kernel.session_phase() == SessionPhase::AwaitingInitialized {
                     return self
-                        .activate_candidate(Restore::begin(internal.worker, 0), stdout)
+                        .activate_candidate(Restore::begin(token, 0), stdout)
                         .await;
                 }
                 if let Err(error) = self.seed_candidate_catalog().await {
@@ -778,8 +758,7 @@ impl Supervisor {
                 self.on_candidate_ready(catalog, stdout).await
             }
             InternalAction::RestoreJournal(cursor) => {
-                let Some(cursor) = cursor.acknowledge(internal.worker, journal::successful(&frame))
-                else {
+                let Some(cursor) = cursor.acknowledge(token, journal::successful(&frame)) else {
                     return self
                         .reject_candidate("candidate rejected session journal", stdout)
                         .await;
@@ -802,27 +781,15 @@ impl Supervisor {
             // The initial worker can die before publishing its first catalog.
             None => true,
         };
-        if same {
-            eprintln!(
-                "libmcp: {}: candidate {} ready; draining incumbent",
-                self.config.server,
-                self.candidate
-                    .as_ref()
-                    .map(|candidate| candidate.worker.release.manifest.generation().as_str())
-                    .unwrap_or("unknown")
-            );
+        if !same {
+            self.notify_catalog_change(stdout).await?;
+        }
+        let phase =
+            RolloverPhase::fence(same, self.kernel.has_queued_method("tools/list", |_| true));
+        if phase == RolloverPhase::Draining {
             return self.begin_drain(stdout).await;
         }
-
-        eprintln!(
-            "libmcp: {}: candidate catalog changed; awaiting client refresh",
-            self.config.server
-        );
-        self.notify_catalog_change(stdout).await?;
-        if self.kernel.has_queued_method("tools/list", |_| true) {
-            return self.begin_drain(stdout).await;
-        }
-        self.phase = RolloverPhase::AwaitingCatalogRefresh;
+        self.phase = phase;
         Ok(())
     }
 
@@ -851,10 +818,11 @@ impl Supervisor {
         let Some(candidate) = self.candidate.as_ref() else {
             return Ok(());
         };
-        if self.phase != RolloverPhase::Draining
-            || self.incumbent_busy()
-            || !matches!(candidate.stage, CandidateStage::Ready)
-        {
+        if !self.phase.freezes(
+            matches!(candidate.stage, CandidateStage::Ready),
+            self.kernel.has_in_flight_dispatches(),
+            self.active_callbacks(),
+        ) {
             return Ok(());
         }
         if self.journal.pinned {
@@ -865,7 +833,40 @@ impl Supervisor {
                 )
                 .await;
         }
-        let cursor = Restore::begin(candidate.worker.token, self.journal.entries.len());
+        // Check both streams before sending even the first journal entry.
+        // An incarnation of the same release can publish a different contract.
+        let preserves = |name: &crate::ToolName, frame: &FramedMessage, private| {
+            self.published_catalog
+                .as_ref()
+                .zip(candidate.worker.catalog.as_ref())
+                .is_some_and(|(old, new)| new.preserves(old, name, frame.value(), private))
+        };
+        let compatible = self.kernel.pending().all(|request| {
+            request
+                .tool_call_meta()
+                .is_none_or(|meta| preserves(&meta.tool_name, request.frame(), false))
+        });
+        if !compatible {
+            return self
+                .reject_candidate("incompatible pending replay contract", stdout)
+                .await;
+        }
+        let cursor = Restore::prepare(
+            candidate.worker.port.token(),
+            &self.journal.entries,
+            |entry| {
+                let RpcEnvelopeKind::Request { method, .. } = entry.envelope() else {
+                    return false;
+                };
+                parse_tool_call_meta(entry, method)
+                    .is_some_and(|meta| preserves(&meta.tool_name, entry, true))
+            },
+        );
+        let Some(cursor) = cursor else {
+            return self
+                .reject_candidate("incompatible session replay contract", stdout)
+                .await;
+        };
         self.continue_restore(cursor, stdout).await
     }
 
@@ -885,16 +886,9 @@ impl Supervisor {
         };
         candidate.stage = CandidateStage::Restoring;
         candidate.deadline = Instant::now() + CANDIDATE_TIMEOUT;
-        let token = candidate.worker.token;
-        let id = self.internal_id(token, "journal")?;
+        let token = candidate.worker.port.token();
+        let id = self.internal_id(token, "journal", InternalAction::RestoreJournal(cursor))?;
         let frame = rewrite_id(self.journal.entries[index].value(), &id)?;
-        let _previous = self.internal.insert(
-            id,
-            InternalRequest {
-                worker: token,
-                action: InternalAction::RestoreJournal(cursor),
-            },
-        );
         if let Err(error) = self.send_worker(token, serialize(&frame)?).await {
             return self.reject_candidate(&error.to_string(), stdout).await;
         }
@@ -914,7 +908,7 @@ impl Supervisor {
             return Ok(());
         };
         if !cursor.authorizes(
-            candidate.worker.token,
+            candidate.worker.port.token(),
             self.journal.entries.len(),
             self.journal.pinned,
             self.kernel.has_in_flight_dispatches(),
@@ -969,7 +963,7 @@ impl Supervisor {
         if self
             .candidate
             .as_ref()
-            .is_some_and(|value| value.worker.token == token)
+            .is_some_and(|value| value.worker.port.token() == token)
         {
             return self.reject_candidate(detail, stdout).await;
         }
@@ -993,7 +987,6 @@ impl Supervisor {
         if let Some(candidate) = self.candidate.take() {
             candidate.worker.kill();
         }
-        self.internal.clear();
         self.phase = RolloverPhase::Recovering;
         let outcome = self.kernel.requeue_pending_for_replay(ReplayBudget {
             max_attempts: MAX_REPLAY_ATTEMPTS,
@@ -1022,7 +1015,7 @@ impl Supervisor {
             self.retry_at = None;
             return self.flush_queue(stdout).await;
         }
-        let token = worker.token;
+        let token = worker.port.token();
         self.candidate = Some(Candidate {
             worker,
             purpose: CandidatePurpose::Recovery,
@@ -1033,7 +1026,6 @@ impl Supervisor {
             if let Some(candidate) = self.candidate.take() {
                 candidate.worker.kill();
             }
-            self.internal.retain(|_, value| value.worker != token);
             return Err(error);
         }
         Ok(())
@@ -1138,7 +1130,7 @@ impl Supervisor {
                 return Ok(());
             }
         };
-        let token = worker.token;
+        let token = worker.port.token();
         eprintln!(
             "libmcp: {}: preparing generation {}",
             self.config.server,
@@ -1160,17 +1152,10 @@ impl Supervisor {
         let seed = self.kernel.replay_seed()?.ok_or_else(|| {
             SupervisorError::Contract("candidate has no initialization seed".to_owned())
         })?;
-        let id = self.internal_id(token, "initialize")?;
+        let id = self.internal_id(token, "initialize", InternalAction::CandidateInitialize)?;
         let initialize = FramedMessage::parse(seed.initialize_request().payload().to_vec())
             .map_err(|error| SupervisorError::Contract(error.to_string()))?;
         let rewritten = rewrite_id(initialize.value(), &id)?;
-        let _previous = self.internal.insert(
-            id,
-            InternalRequest {
-                worker: token,
-                action: InternalAction::CandidateInitialize,
-            },
-        );
         self.send_worker(token, serialize(&rewritten)?).await
     }
 
@@ -1186,16 +1171,9 @@ impl Supervisor {
         })?;
         candidate.worker.send(initialized.to_vec()).await?;
         candidate.stage = CandidateStage::Catalog;
-        let token = candidate.worker.token;
-        let id = self.internal_id(token, "tools")?;
+        let token = candidate.worker.port.token();
+        let id = self.internal_id(token, "tools", InternalAction::CandidateCatalog)?;
         let request = json!({"jsonrpc": "2.0", "id": id.to_json_value(), "method": "tools/list"});
-        let _previous = self.internal.insert(
-            id,
-            InternalRequest {
-                worker: token,
-                action: InternalAction::CandidateCatalog,
-            },
-        );
         self.send_worker(token, serialize(&request)?).await
     }
 
@@ -1203,15 +1181,8 @@ impl Supervisor {
         let token = self
             .active_token()
             .ok_or_else(|| SupervisorError::Contract("active worker is absent".to_owned()))?;
-        let id = self.internal_id(token, "tools")?;
+        let id = self.internal_id(token, "tools", InternalAction::ActiveCatalog)?;
         let request = json!({"jsonrpc": "2.0", "id": id.to_json_value(), "method": "tools/list"});
-        let _previous = self.internal.insert(
-            id,
-            InternalRequest {
-                worker: token,
-                action: InternalAction::ActiveCatalog,
-            },
-        );
         self.send_active(serialize(&request)?).await
     }
 
@@ -1237,8 +1208,6 @@ impl Supervisor {
             return Ok(());
         };
         candidate.worker.kill();
-        self.internal
-            .retain(|_, request| request.worker != candidate.worker.token);
         eprintln!("libmcp: {}: {reason}", self.config.server);
         match candidate.purpose {
             CandidatePurpose::Rollover => {
@@ -1288,47 +1257,13 @@ impl Supervisor {
         frame: &FramedMessage,
         method: &crate::RpcMethod,
     ) -> crate::ReplayContract {
-        if method.is_initialize()
-            || matches!(
-                method.as_str(),
-                "ping"
-                    | "tools/list"
-                    | "resources/list"
-                    | "resources/templates/list"
-                    | "resources/read"
-                    | "prompts/list"
-                    | "prompts/get"
-                    | "completion/complete"
-            )
-        {
-            return EffectRecovery::ReplaySafe.replay_contract();
-        }
-        if !method.is_tools_call() {
-            return EffectRecovery::AtMostOnce.replay_contract();
-        }
-        let Some(meta) = parse_tool_call_meta(frame, method) else {
-            return EffectRecovery::AtMostOnce.replay_contract();
-        };
-        let Some(contract) = self
-            .published_catalog
-            .as_ref()
-            .and_then(|catalog| catalog.contract(&meta.tool_name))
-        else {
-            return EffectRecovery::AtMostOnce.replay_contract();
-        };
-        if contract.recovery() == EffectRecovery::Deduplicated {
-            let key_present = contract
-                .deduplication_key_pointer()
-                .and_then(|pointer| frame.value().pointer(pointer))
-                .is_some_and(|key| key.is_string() || key.is_number());
-            if !key_present {
-                return EffectRecovery::AtMostOnce.replay_contract();
-            }
-        }
-        match contract.recovery() {
-            EffectRecovery::ProbeRequired => EffectRecovery::AtMostOnce.replay_contract(),
-            recovery => recovery.replay_contract(),
-        }
+        let contract = parse_tool_call_meta(frame, method)
+            .and_then(|meta| self.published_catalog.as_ref()?.contract(&meta.tool_name));
+        EffectRecovery::supervised(
+            method.as_str(),
+            contract.map(crate::ToolEffectContract::recovery),
+            contract.is_some_and(|c| c.operation_key(frame.value()).is_some()),
+        )
     }
 
     fn record_session_transition(
@@ -1349,7 +1284,17 @@ impl Supervisor {
         match contract.state() {
             SessionStateContract::Stateless => {}
             SessionStateContract::Journaled { key } => {
-                journal::record(&mut self.journal.entries, key, request.frame(), response)?;
+                journal::record_guarded(
+                    &mut self.journal.entries,
+                    key,
+                    request.frame(),
+                    response,
+                    |before, after| {
+                        contract
+                            .recovery()
+                            .migrates(true, contract.retains_key(before, after))
+                    },
+                )?;
                 // Only a state-restore refusal can be repaired by a corrected transition.
                 if self
                     .rejected_generation
@@ -1485,12 +1430,11 @@ impl Supervisor {
         let Some(route) = active.callbacks.get_mut(id) else {
             return Ok(());
         };
-        let CallbackRoute::Waiting(original) = route else {
+        let Some(original) = route.begin() else {
             return Ok(());
         };
-        let payload = serialize(&rewrite_id(frame.value(), original)?)?;
-        *route = CallbackRoute::Flushing;
-        let token = active.token;
+        let payload = serialize(&rewrite_id(frame.value(), &original)?)?;
+        let token = active.port.token();
         if let Err(error) = active.enqueue(payload, Some(id.clone())).await {
             self.handle_worker_loss_by_id(Some(token), &error.to_string(), stdout)
                 .await?;
@@ -1585,15 +1529,8 @@ impl Supervisor {
         write_value(stdout, &response, self.config.frame_limit).await
     }
 
-    fn gating_new_work(&self) -> bool {
-        matches!(
-            self.phase,
-            RolloverPhase::Draining | RolloverPhase::Recovering
-        )
-    }
-
     fn active_token(&self) -> Option<u64> {
-        self.active.as_ref().map(|worker| worker.token)
+        self.active.as_ref().map(|worker| worker.port.token())
     }
 
     fn active_callbacks(&self) -> usize {
@@ -1631,12 +1568,12 @@ impl Supervisor {
 
     async fn send_worker(&self, token: u64, frame: Vec<u8>) -> Result<(), SupervisorError> {
         if let Some(active) = self.active.as_ref()
-            && active.token == token
+            && active.port.token() == token
         {
             return active.send(frame).await;
         }
         if let Some(candidate) = self.candidate.as_ref()
-            && candidate.worker.token == token
+            && candidate.worker.port.token() == token
         {
             return candidate.worker.send(frame).await;
         }
@@ -1645,26 +1582,44 @@ impl Supervisor {
         )))
     }
 
-    fn internal_id(&mut self, token: u64, kind: &str) -> Result<RequestId, SupervisorError> {
-        self.next_internal = self
+    fn worker_mut(&mut self, token: u64) -> Option<&mut WorkerHandle> {
+        if self.active_token() == Some(token) {
+            return self.active.as_mut();
+        }
+        self.candidate
+            .as_mut()
+            .map(|c| &mut c.worker)
+            .filter(|worker| worker.port.token() == token)
+    }
+
+    fn internal_id(
+        &mut self,
+        token: u64,
+        kind: &str,
+        action: InternalAction,
+    ) -> Result<RequestId, SupervisorError> {
+        let serial = self
             .next_internal
-            .checked_add(1)
+            .issue()
             .ok_or_else(|| SupervisorError::Contract("internal request ID exhausted".to_owned()))?;
-        Ok(RequestId::text(format!(
-            "io.libmcp/{token}/{kind}/{}",
-            self.next_internal
-        )))
+        let key = format!("io.libmcp/{token}/{kind}/{serial}");
+        let worker = self
+            .worker_mut(token)
+            .ok_or_else(|| SupervisorError::Contract("unknown private worker".to_owned()))?;
+        if !worker.port.reserve(key.clone(), action) {
+            return Err(SupervisorError::Contract(
+                "private request already in flight".to_owned(),
+            ));
+        }
+        Ok(RequestId::text(key))
     }
 
     fn next_callback_id(&mut self) -> Result<RequestId, SupervisorError> {
-        self.next_callback = self
+        let serial = self
             .next_callback
-            .checked_add(1)
+            .issue()
             .ok_or_else(|| SupervisorError::Contract("callback request ID exhausted".to_owned()))?;
-        Ok(RequestId::text(format!(
-            "io.libmcp/callback/{}",
-            self.next_callback
-        )))
+        Ok(RequestId::text(format!("io.libmcp/callback/{serial}")))
     }
 
     fn shutdown(&mut self) {
@@ -1775,7 +1730,10 @@ async fn worker_io_loop(
                 return format!("worker input failed: {error}");
             }
             if let Some(id) = input.callback
-                && events.send(Event::CallbackFlushed(id)).await.is_err()
+                && events
+                    .send(Event::CallbackFlushed { token, id })
+                    .await
+                    .is_err()
             {
                 return "host event receiver closed".to_owned();
             }

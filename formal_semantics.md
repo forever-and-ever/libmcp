@@ -39,6 +39,23 @@ handoff, the producer establishes the consumer's premise for the same label.
 [The finite-history theorems](proofs/history.rs) lift these local obligations
 to every prefix and continuation. They do not assert progress.
 
+### Cuts of an observation
+
+Fix one immutable sequence of observations R. A cursor identifies the same
+R and a cut i, where 0 ≤ i ≤ |R|. A positive limit L selects R[i..j) with
+j = min(i + L, |R|). A continuation exists exactly when j < |R|. It starts
+at j. The commuting square is concatenation:
+
+    R[0..i) ++ R[i..j) = R[0..j).
+
+Changing L does not change identity. A nonnegative charge on each row can
+further shorten the page to the longest affordable prefix. A charge for
+one row of a representation need not equal the encoded size of a response;
+an envelope limit requires a separate check. When nothing fits, refuse or
+advance another explicit dimension of the observation. Never return the same
+cursor with no progress. [Page selection](crates/libmcp/src/paging.rs) uses
+the same history law as recovery.
+
 ## Vocabulary
 
 Names are fixed as follows.
@@ -321,7 +338,10 @@ Cold --accept(initialize)--> Cold
 The host patches list-change capabilities it actually implements. It records
 the exact public initialization seed. Each later worker receives an equivalent
 private handshake with host-owned request IDs. Candidate handshake responses
-never escape to the public client.
+never escape to the public client. Private response identity is the pair
+(worker incarnation, request ID), not the textual ID alone. A public request
+can use the same ID on another pipe. During initialization and restoration,
+the private pipe cannot simultaneously answer public work.
 
 ### Normal Dispatch
 
@@ -331,9 +351,9 @@ For a request `i` in `Serving(g)`:
 accept(i); classify(i); mark Dispatched(g, 0); dispatch(g, i, 0)
 ```
 
-Classification precedes dispatch. Absence, contradiction, or malformed private
-metadata resolves to the least replay authority consistent with standard MCP
-annotations; unclassified tool calls are `AtMostOnce`.
+Classification precedes dispatch. A malformed reserved contract fails catalog
+validation. Absence permits standard hints; a valid private restriction takes
+precedence over those hints. Unclassified tool calls are `AtMostOnce`.
 
 On a valid worker response:
 
@@ -403,6 +423,12 @@ receives a list-change notification for an identical-catalog activation.
 Queued invocations then dispatch to `h` in sequence order. Only after activation
 and queue transfer may `g` be terminated and reaped.
 
+Before sending the first saved transition, the host checks every retained
+tool contract against the successor. Public catalog equality does not imply
+private contract equality. The generic adapter requires the same compaction
+and recovery laws. A durable operation key must survive both normalization
+and private ID rewriting, including every older entry touched by a rebase.
+
 If restoration fails, `h` is destroyed, the fence is removed, and queued work
 returns to `g` in order. No candidate state is merged into `g`.
 
@@ -426,7 +452,10 @@ AtMostOnce    -> reply(AmbiguousOutcome)
 
 The host selects one verified generation, starts a fresh worker, replays the
 initialization seed, restores the session checkpoint or journal, and then
-processes the recovery queue. A held probe blocks younger replay when ordering
+processes the recovery queue. Even a fresh incarnation of the same generation
+must still admit the outstanding attempts under their original laws. Otherwise
+the recovery fails, reporting unknown outcomes as ambiguous, not undispatched.
+A held probe blocks younger replay when ordering
 could matter. A consumer may explicitly declare an independent recovery lane;
 the base semantics does not infer independence.
 

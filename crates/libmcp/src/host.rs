@@ -597,6 +597,10 @@ impl HostSessionKernel {
             .any(|request| request.attempt.scheduled().is_none())
     }
 
+    pub(crate) fn pending(&self) -> impl Iterator<Item = &PendingRequest> {
+        self.pending.values()
+    }
+
     /// Returns immutable pending invocation state by public request ID.
     pub fn pending_request(&self, request_id: &RequestId) -> Option<&PendingRequest> {
         self.pending.get(request_id)

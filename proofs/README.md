@@ -15,6 +15,11 @@ events. Equal abstract states stay equal under any common continuation. See
 [the abstract machine](../formal_semantics.md) for the observers and progress
 assumptions. The following proofs cover parts of that machine.
 
+- [Authority](../crates/libmcp/src/effect/recovery.rs). The generic host
+  permits automatic repetition only for built-in observations, replay-safe
+  tools or deduplicated calls with a key. A call can cross a worker boundary
+  only under an unchanged law with its evidence intact. Adapters decode
+  contracts and check key identity; durable deduplication is a business law.
 - [Attempts](../crates/libmcp/src/replay.rs). First dispatch and trusted snapshot
   restoration establish the representation invariant. Loss, probe resolution,
   redispatch and completion preserve it. Scheduling spends nothing; consuming a
@@ -35,12 +40,23 @@ assumptions. The following proofs cover parts of that machine.
   unrelated field. Under those premises the compacted journal has the same
   last writes as the successful history, including under later updates. This
   does not prove JSON normalization, measured lengths, slot selection, or loader availability.
+- [Routing](../crates/libmcp/src/supervisor/port.rs). Only the owning pipe and
+  matching key can release a private reservation. A callback can be forwarded
+  once; only an owner flush discharges it. The [fence](../crates/libmcp/src/supervisor/fence.rs)
+  blocks new dispatch while draining or recovering, grants catalog refresh
+  its cut and admits restoration only at quiescence.
 - [Activation](../crates/libmcp/src/supervisor/restore.rs). A cursor accepts
   one successful acknowledgement at a time for its worker. A host-local clock
-  allocates fresh, nonzero worker tokens and refuses exhaustion. Authorization
+  allocates fresh, nonzero identities and refuses exhaustion. Preparation
+  requires approval receipts for the entire journal. Authorization
   requires the same worker, complete extent, migratable state and no incumbent
-  dispatches or callbacks. The supervisor must keep the journal frozen, route
-  private IDs correctly and report the real outstanding work.
+  dispatches or callbacks. The supervisor must keep the journal frozen, attach
+  the actual worker identity, check the pending set and report outstanding work.
+- [Paging](../crates/libmcp/src/paging.rs). Each continuation advances to the
+  first omitted row, even when the page size changes. Concatenating any such
+  chain reconstructs the corresponding prefix. Under a second, additive bound
+  the first refused charge rules out every longer prefix. Snapshot identity,
+  cursor encoding and actual charges are caller obligations.
 
 The proof does not cover every caller, asynchronous scheduling, I/O, allocator
 failure, process death, or liveness. Keep protocol, reexec and crash tests.

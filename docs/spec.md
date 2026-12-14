@@ -196,7 +196,14 @@ Effect recovery is orthogonal to rollover state:
 
 Reserved `_meta["io.libmcp/effect"]` carries these contracts. The supervisor
 removes it from the public catalog. Legacy annotations remain a conservative
-compatibility source; absent evidence, a tool is `AtMostOnce`.
+compatibility source; absent evidence, a tool is `AtMostOnce`. A malformed
+reserved contract invalidates the catalog rather than granting a fallback.
+
+The supervisor checks pending retries and the complete journal against the
+receiving worker's private contracts before any restoration write. Matching
+public tool lists do not establish this. A deduplicated call needs a string or
+numeric operation key. A session transition whose key is missing, changes
+under normalization, or depends on the rewritten RPC ID pins the session.
 
 For a journaled selector with one shared scope, a parent sets
 `LIBMCP_SELECTION_RECEIPTS=1` on its private worker. A successful result may
@@ -210,7 +217,7 @@ Each successful selection updates the shared scope of that tool's retained
 slots and moves the selected slot to the end. Failed calls change nothing.
 The journal admits at most 32 frames and 1 MiB in total, atomically. Recovery
 replays ordinary requests in order, before admitting new work. A host with its own
-startup protocol can use `supervisor::WorkerClock` to identify each incarnation
+startup protocol can use a separate `Serial` to identify each incarnation
 and `supervisor::Restore` to consume successful acknowledgements. It must freeze
 the journal for the cursor's lifetime and correlate every private request ID.
 

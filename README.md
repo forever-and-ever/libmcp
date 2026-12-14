@@ -30,8 +30,9 @@ rendering from content selection: changing render must not reveal new informatio
 Tools choose their own detail modes or content axes; compact porcelain is the default.
 
 Version 3 removes render-time preview bounds. `render_json_porcelain` takes only
-the selected value; content limits and continuation belong to tools. Consumers
-must make default selections appropriately small before upgrading.
+the selected value. Tools own content limits and cursor identity. `PageSpan`
+selects an ordered interval; `paging::fitting_prefix` adds a charge limit.
+Consumers must make default selections appropriately small before upgrading.
 `ToolProjection` is now explicitly implemented (or derived), permitting custom
 encoders through `#[libmcp(porcelain = path)]`. See the
 [model output contract](docs/spec.md#model-ux-doctrine) for rendering and schema helpers.

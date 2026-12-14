@@ -3,26 +3,26 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-/// Monotone tokens for process incarnations within one running host.
+/// Monotone identities within a single owner. Use a separate clock per namespace.
 #[derive(Debug, Default)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub struct WorkerClock {
+pub struct Serial {
     last: u64,
 }
 
 #[cfg(verus_keep_ghost)]
 verus! {
-impl WorkerClock {
+impl Serial {
     pub closed spec fn issued(&self) -> nat { self.last as nat }
 }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-impl WorkerClock {
+impl Serial {
     /// Allocate a nonzero token. Exhaustion is terminal, never saturation or reuse.
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         ensures
-            #![verifier::proof_note("Each worker token advances once or exhaustion leaves the clock unchanged")]
+            #![verifier::proof_note("Each identity advances once or exhaustion leaves the clock unchanged")]
             (out is None) == (old(self).issued() == u64::MAX),
             out is Some ==> out->Some_0 == final(self).issued() == old(self).issued()+1,
             out is None ==> final(self).issued() == old(self).issued(),
@@ -55,6 +55,47 @@ impl Restore {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Restore {
+    /// Reject an incompatible journal before any private session dispatch.
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires forall|i:int| 0 <= i < entries@.len() ==>
+            call_requires(approve, (&(#[trigger] entries@[i]),)),
+        ensures
+            #![verifier::proof_note("A prepared cursor covers only approved entries; refusal witnesses an incompatible call")]
+            out is Some ==> {
+                let r = out->Some_0;
+                r.owner() == worker && r.bound() == entries@.len() && r.prefix() == 0
+                && forall|i:int| 0 <= i < entries@.len() ==>
+                    call_ensures(approve, (&(#[trigger] entries@[i]),), true)
+            },
+            out is None ==> exists|i:int| 0 <= i < entries@.len() &&
+                call_ensures(approve, (&(#[trigger] entries@[i]),), false),
+    ))]
+    pub(super) fn prepare<T, F: Fn(&T) -> bool>(
+        worker: u64,
+        entries: &[T],
+        approve: F,
+    ) -> Option<Self> {
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                i <= entries@.len(),
+                forall|j:int| 0 <= j < entries@.len() ==>
+                    call_requires(approve, (&(#[trigger] entries@[j]),)),
+                forall|j:int| 0 <= j < i ==>
+                    call_ensures(approve, (&(#[trigger] entries@[j]),), true),
+            decreases entries@.len()-i,
+        ))]
+        while i < entries.len() {
+            if !approve(&entries[i]) {
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(call_ensures(approve, (&entries@[i as int],), false)); }
+                return None;
+            }
+            i += 1;
+        }
+        Some(Self::begin(worker, entries.len()))
+    }
+
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         ensures
             #![verifier::proof_note("Restore starts with no acknowledgements for this worker and extent")]

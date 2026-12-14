@@ -24,4 +24,20 @@ verify = ["selection", "restoration", "loadable", "admit", "publish"]
 
 [restore]
 source = "crates/libmcp/src/supervisor/restore.rs"
-verify = ["WorkerClock::issue", "Restore::begin", "Restore::next", "Restore::acknowledge", "Restore::authorizes"]
+verify = ["Serial::issue", "Restore::prepare", "Restore::begin", "Restore::next", "Restore::acknowledge", "Restore::authorizes"]
+
+[recovery]
+source = "crates/libmcp/src/effect/recovery.rs"
+verify = ["EffectRecovery::replay_contract", "EffectRecovery::supervised", "EffectRecovery::migrates"]
+
+[fence]
+source = "crates/libmcp/src/supervisor/fence.rs"
+verify = ["RolloverPhase::fence", "RolloverPhase::route", "RolloverPhase::freezes"]
+
+[paging]
+source = "crates/libmcp/src/paging.rs"
+verify = ["partition", "PageSpan::new", "PageSpan::next_offset", "PageSpan::select", "maximal", "fitting_prefix"]
+
+[port]
+source = "crates/libmcp/src/supervisor/port.rs"
+verify = ["Port::reserve", "Port::receive", "Callback::begin", "Callback::flushed"]

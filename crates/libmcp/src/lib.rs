@@ -16,6 +16,7 @@ pub mod host;
 pub mod journal;
 pub mod jsonrpc;
 pub mod normalize;
+pub mod paging;
 pub mod projection;
 pub mod render;
 pub mod replay;
@@ -50,6 +51,7 @@ pub use normalize::{
     NumericParseError, PathNormalizeError, checked_u64_to_usize, normalize_local_path,
     parse_human_unsigned_u64,
 };
+pub use paging::PageSpan;
 pub use projection::{
     FallbackJsonProjection, ProjectionError, ProjectionPolicy, SelectorProjection, SelectorRef,
     StructuredProjection, SurfaceKind, SurfacePolicy, TimestampText, ToolProjection,
@@ -67,7 +69,7 @@ pub use rollout::{
     LIBMCP_RELEASE_GENERATION_ENV, ReleaseId, ReleaseManifest, ReleaseObservation, ReleasePointer,
     ReleaseProvenance, ReleaseRuntime, StateCompatibility, load_release, verify_release,
 };
-pub use supervisor::{SupervisorConfig, SupervisorError, run_supervised};
+pub use supervisor::{Serial, SupervisorConfig, SupervisorError, run_supervised};
 pub use telemetry::{TelemetryFlushPolicy, TelemetryLog, ToolErrorDetail, ToolOutcome};
 pub use types::{Generation, InvariantViolation};
 

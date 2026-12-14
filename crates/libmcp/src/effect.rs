@@ -1,37 +1,15 @@
 //! Effect-recovery and session-migration contracts extracted from MCP catalogs.
 
-use crate::{ReplayContract, jsonrpc::ToolName};
+mod recovery;
+
+pub use self::recovery::EffectRecovery;
+use crate::jsonrpc::ToolName;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use thiserror::Error;
 
 const META_KEY: &str = "io.libmcp/effect";
-
-/// Recovery authority granted after a worker dies with an unknown outcome.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EffectRecovery {
-    /// An arbitrary failed prefix followed by another attempt is effect-equivalent to one attempt.
-    ReplaySafe,
-    /// A stable key is enforced by a durable deduplication authority.
-    Deduplicated,
-    /// Domain evidence must resolve the unknown outcome before another attempt.
-    ProbeRequired,
-    /// The host may dispatch at most one attempt.
-    AtMostOnce,
-}
-
-impl EffectRecovery {
-    /// Projects the richer contract onto the continuity kernel's retry law.
-    pub const fn replay_contract(self) -> ReplayContract {
-        match self {
-            Self::ReplaySafe | Self::Deduplicated => ReplayContract::Convergent,
-            Self::ProbeRequired => ReplayContract::ProbeRequired,
-            Self::AtMostOnce => ReplayContract::NeverReplay,
-        }
-    }
-}
 
 /// Logical session-state treatment during generation rollover.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -84,6 +62,19 @@ impl ToolEffectContract {
     /// Returns the JSON Pointer naming a durable operation key.
     pub fn deduplication_key_pointer(&self) -> Option<&str> {
         self.deduplication_key_pointer.as_deref()
+    }
+
+    pub(crate) fn operation_key<'a>(&self, call: &'a Value) -> Option<&'a Value> {
+        call.pointer(self.deduplication_key_pointer()?)
+            .filter(|key| key.is_string() || key.is_number())
+    }
+
+    /// A slot rebase and the private ID rewrite must both preserve the key.
+    pub(crate) fn retains_key(&self, before: &Value, after: &Value) -> bool {
+        self.deduplication_key_pointer() != Some("/id")
+            && self
+                .operation_key(before)
+                .is_some_and(|key| Some(key) == self.operation_key(after))
     }
 }
 
@@ -139,6 +130,30 @@ impl ToolCatalog {
         self.contracts.get(name)
     }
 
+    /// A retry keeps the public ID; a private restoration rewrites it and
+    /// additionally needs the same session compaction law on both sides.
+    pub(crate) fn preserves(
+        &self,
+        original: &Self,
+        name: &ToolName,
+        call: &Value,
+        private: bool,
+    ) -> bool {
+        let Some(old) = original.contract(name) else {
+            return false;
+        };
+        if private && !matches!(old.state(), SessionStateContract::Journaled { .. }) {
+            return false;
+        }
+        let keyed = if private {
+            old.retains_key(call, call)
+        } else {
+            old.operation_key(call).is_some()
+        };
+        old.recovery()
+            .migrates(self.contract(name) == Some(old), keyed)
+    }
+
     /// Returns a deterministic equality witness for catalog rollover.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
         serde_json::to_vec(&self.public_tools)
@@ -190,8 +205,13 @@ fn parse_contract(object: &Map<String, Value>) -> Result<ToolEffectContract, Eff
         .get("_meta")
         .and_then(Value::as_object)
         .and_then(|meta| meta.get(META_KEY))
-        .and_then(Value::as_object)
     {
+        let contract = contract
+            .as_object()
+            .ok_or_else(|| EffectContractError::InvalidState {
+                tool: name.to_owned(),
+                reason: "effect contract must be an object",
+            })?;
         let recovery_object = contract
             .get("recovery")
             .and_then(Value::as_object)
@@ -363,6 +383,13 @@ mod tests {
 
     #[test]
     fn catalog_refinement_is_conservative_and_private() {
+        // A malformed private declaration cannot fall back to a public hint.
+        let corrupt = json!({"tools": [{
+            "name": "spend",
+            "annotations": {"idempotentHint": true},
+            "_meta": {"io.libmcp/effect": "at_most_once"}
+        }]});
+        assert!(ToolCatalog::parse(&corrupt).is_err());
         let result = json!({"tools": [
             {
                 "name": "observe",
