@@ -66,10 +66,8 @@ no daemon, registry, or release store is required to build or run a consumer.
 
 ## Development
 
-For local changes, keep the full workspace clean:
+Run the [production proofs](proofs/README.md), formatting, Clippy, tests and documentation checks together:
 
 ```bash
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-targets --all-features
+python3 check.py deep
 ```

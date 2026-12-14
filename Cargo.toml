@@ -6,7 +6,6 @@ resolver = "3"
 categories = ["development-tools", "command-line-utilities"]
 description = "Industrial MCP hardening spine with host/worker recovery, model-facing rendering doctrine, and operational telemetry."
 edition = "2024"
-homepage = "https://github.com/forever-and-ever/libmcp"
 keywords = ["mcp", "tooling", "ai", "json-rpc", "operations"]
 license = "Apache-2.0"
 repository = "https://github.com/forever-and-ever/libmcp"
@@ -14,7 +13,6 @@ rust-version = "1.98.0"
 version = "3.0.1"
 
 [workspace.dependencies]
-assert_matches = "1.5.0"
 proc-macro2 = "1.0.103"
 proc-macro-crate = "3.5.0"
 quote = "1.0.41"
@@ -34,7 +32,7 @@ url = "2.5.7"
 [workspace.lints.rust]
 elided_lifetimes_in_paths = "deny"
 missing_docs = "deny"
-unexpected_cfgs = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(verus_keep_ghost)"] }
 unsafe_code = "deny"
 unused_crate_dependencies = "warn"
 unused_lifetimes = "deny"

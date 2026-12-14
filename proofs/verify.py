@@ -1,0 +1,186 @@
+"""Check one workspace against the theory and verifier pinned by its libmcp."""
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from typing import NotRequired, TypedDict
+
+HERE = Path(__file__).resolve().parent
+ROOT = Path.cwd()
+REVISION = (HERE / "verus-rev").read_text().strip()
+HISTORY = {"history::refine", "history::handoff", "history::resume"}
+
+# This convention restricts cfg to proof material, imports and ordinary derives.
+# It does not certify arbitrary macro expansion.
+GHOST = re.compile(
+    r"#\s*\[\s*cfg\s*\(\s*verus_keep_ghost\s*\)\s*\]\s*(?=use\b|(?:verus|proof|proof_decl)!)"
+    r"|#\s*\[\s*cfg\s*\(\s*not\s*\(\s*verus_keep_ghost\s*\)\s*\)\s*\]\s*(?=use\b)"
+    r"|#\s*\[\s*cfg_attr\s*\(\s*verus_keep_ghost\s*,\s*(?=verus_(?:verify|spec)\b)"
+    r"|#\s*\[\s*cfg_attr\s*\(\s*not\s*\(\s*verus_keep_ghost\s*\)\s*,\s*"
+    r"(?=derive\b|default\b|expect\b|serde\b|error\b)"
+)
+
+
+class Target(TypedDict):
+    source: str
+    verify: list[str]
+    translate: NotRequired[list[str]]
+    libmcp: NotRequired[bool]
+
+
+def inputs(depfile: Path) -> set[Path]:
+    rule = depfile.read_text().splitlines()[0]
+    return {Path(p).resolve() for p in shlex.split(rule.split(": ", 1)[1])}
+
+
+def production() -> set[Path]:
+    # Read depfiles of this Cargo invocation, never an arena-wide glob.
+    command = [
+        "cargo",
+        "check",
+        "--locked",
+        "--workspace",
+        "--all-features",
+        "--message-format=json-render-diagnostics",
+    ]
+    files = set()
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as check:
+        assert check.stdout is not None
+        for line in check.stdout:
+            message = json.loads(line)
+            if message["reason"] != "compiler-artifact" or message["profile"]["test"]:
+                continue
+            manifest = Path(message["manifest_path"])
+            if not (
+                manifest.is_relative_to(ROOT) or manifest.is_relative_to(HERE.parent)
+            ):
+                continue
+            for filename in message["filenames"]:
+                path = Path(filename)
+                if path.suffix == ".rmeta":
+                    files.update(
+                        inputs(path.with_name(path.stem.removeprefix("lib") + ".d"))
+                    )
+    if check.returncode:
+        sys.exit(check.returncode)
+    return files
+
+
+def toolchain() -> str:
+    if any(os.getenv(k) for k in ("VERUS_Z3_PATH", "VERUS_EXTRA_ARGS", "VERUS_ROOT")):
+        sys.exit("Use the pinned verus-1337 distribution without overrides")
+    rust = subprocess.check_output(["rustc", "-Vv"], text=True)
+    fields = dict(line.split(": ", 1) for line in rust.splitlines() if ": " in line)
+    expected = fields["release"] + "-" + fields["host"]
+    return expected
+
+
+def verify(tmp: Path) -> None:
+    targets = tomllib.loads((ROOT / "proofs.toml").read_text())
+    if not targets:
+        sys.exit("No production proof targets")
+    compiler = toolchain()
+    compiled = set()
+    for plain in (False, True):
+        group = {k: v for k, v in targets.items() if bool(v.get("translate")) == plain}
+        if group:
+            compiled.update(prove(tmp, compiler, group, plain))
+    missing = compiled - production()
+    if missing:
+        sys.exit(f"Verified sources absent from Cargo: {missing}")
+
+
+def prove(
+    tmp: Path, compiler: str, targets: dict[str, Target], plain: bool
+) -> set[Path]:
+    modules = {} if plain else {"history": HERE / "history.rs"}
+    required = set() if plain else set(HISTORY)
+    translate = []
+    for name, entry in targets.items():
+        base = HERE.parent if entry.get("libmcp") else ROOT
+        source = (base / entry["source"]).resolve()
+        if not name.isidentifier() or name in modules or not entry["verify"]:
+            sys.exit(f"Invalid verification target: {name}")
+        if (
+            not source.is_relative_to(base)
+            or "src" not in source.relative_to(base).parts
+        ):
+            sys.exit(f"Expected a local production module: {source}")
+        if "verus_keep_ghost" in GHOST.sub("", source.read_text()):
+            sys.exit(f"Unexpected ghost selection: {source}")
+        modules[name] = source
+        required.update(f"{name}::{symbol}" for symbol in entry["verify"])
+        translate.extend(f"{name}::{symbol}" for symbol in entry.get("translate", []))
+    if len(set(modules.values())) != len(modules) or not set(translate) <= required:
+        sys.exit("Duplicate module or unlabelled translation target")
+    root = tmp / "service.rs"
+    root.write_text(
+        "#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene), verus::untrusted)]\n"
+        '#![allow(dead_code, reason = "Cargo, not the proof root, supplies callers")]\n'
+        + "".join(
+            f"#[path = {json.dumps(str(source), ensure_ascii=False)}]\npub mod {name};\n"
+            for name, source in modules.items()
+        )
+    )
+    deps = tmp / "service.d"
+    flags = ["--check-plain", "-C", "opt-level=3"] if translate else []
+    for target in translate:
+        flags.extend(["--check-translation", target])
+    command = [
+        "verus-1337",
+        "--edition=2024",
+        "--crate-type=lib",
+        "--no-cheating",
+        "--output-json",
+        f"--emit=dep-info={deps},metadata={tmp / 'service.rmeta'}",
+        *flags,
+        str(root),
+    ]
+    run = subprocess.run(command, check=False, stdout=subprocess.PIPE, text=True)
+    if run.returncode:
+        sys.exit(run.returncode)
+    report = json.loads(run.stdout)
+    tool = report["verus"]
+    if (
+        tool["commit"] != REVISION
+        or tool["profile"] != "release"
+        or tool["version"].endswith(".dirty")
+        or tool["toolchain"].split()[0] != compiler
+    ):
+        sys.exit(f"Expected verus-1337 {REVISION} on {compiler}, got {tool}")
+    result = report["verification-results"]
+    if not (
+        result["success"]
+        and result["is-verifying-entire-crate"]
+        and result["verified"] >= len(required)
+        and not result["errors"]
+        and result.get("mir-checks", 0) == 2 * len(translate)
+    ):
+        sys.exit(f"Incomplete proof: {result}")
+    actual = {
+        symbol.removeprefix("service::")
+        for symbol, details in report["func-details"].items()
+        if symbol.startswith("service::") and details["obligation_proof_notes"]
+    }
+    if required != actual:
+        sys.exit(f"Labelled obligations changed: {sorted(actual ^ required)}")
+    if inputs(deps) != {root, *modules.values()}:
+        sys.exit(
+            f"Unexpected verifier inputs: {inputs(deps) ^ {root, *modules.values()}}"
+        )
+    print(
+        f"verus-1337 {REVISION[:8]}: {result['verified']} verified, "
+        f"{len(actual)} labelled, {2 * len(translate)} MIR checks, 0 errors"
+    )
+    return set(modules.values()) - {HERE / "history.rs"}
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="service-proof-") as scratch:
+        verify(Path(scratch))

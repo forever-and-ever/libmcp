@@ -1,13 +1,15 @@
 //! Durable public-session runtime primitives for hardened MCP hosts.
 
+mod backlog;
+
 use crate::{
     jsonrpc::{
         FrameParseError, FramedMessage, RequestId, RpcEnvelopeKind, RpcMethod, ToolCallMeta,
         parse_tool_call_meta,
     },
     replay::{
-        ExecutionKnowledge, ProbeResolution, ReplayAllowance, ReplayContract, RequestDisposition,
-        request_disposition,
+        Attempt, ExecutionKnowledge, ProbeResolution, ReplayAllowance, ReplayContract,
+        RequestDisposition,
     },
 };
 use schemars::JsonSchema;
@@ -162,12 +164,9 @@ pub struct PendingRequest {
     method: RpcMethod,
     sequence: u64,
     frame: FramedMessage,
-    replay_contract: ReplayContract,
+    attempt: Attempt,
     started_at: StdInstant,
     tool_call_meta: Option<ToolCallMeta>,
-    execution_knowledge: ExecutionKnowledge,
-    replay_attempts: u8,
-    scheduled_disposition: Option<RequestDisposition>,
 }
 
 impl PendingRequest {
@@ -188,7 +187,7 @@ impl PendingRequest {
 
     /// Returns the invocation's replay contract.
     pub const fn replay_contract(&self) -> ReplayContract {
-        self.replay_contract
+        self.attempt.contract()
     }
 
     /// Returns the local invocation start time.
@@ -203,12 +202,12 @@ impl PendingRequest {
 
     /// Returns what the kernel knows about execution.
     pub const fn execution_knowledge(&self) -> ExecutionKnowledge {
-        self.execution_knowledge
+        self.attempt.knowledge()
     }
 
     /// Returns replay attempts actually dispatched.
     pub const fn replay_attempts(&self) -> u8 {
-        self.replay_attempts
+        self.attempt.used()
     }
 }
 
@@ -442,10 +441,10 @@ impl HostSessionKernel {
                 method: request.method.clone(),
                 sequence: request.sequence,
                 frame: request.frame.payload().to_vec(),
-                replay_contract: request.replay_contract,
-                execution_knowledge: request.execution_knowledge,
-                replay_attempts: request.replay_attempts,
-                scheduled_disposition: request.scheduled_disposition,
+                replay_contract: request.replay_contract(),
+                execution_knowledge: request.execution_knowledge(),
+                replay_attempts: request.replay_attempts(),
+                scheduled_disposition: request.attempt.scheduled(),
                 age_ms: duration_millis_u64(request.started_at.elapsed()),
             })
             .collect::<Vec<_>>();
@@ -519,7 +518,7 @@ impl HostSessionKernel {
         frame: FramedMessage,
         queue_capacity: usize,
     ) -> Result<(), HostRejection> {
-        if self.queued_frames.len() >= queue_capacity {
+        if !backlog::admits(0, self.queued_frames.len(), queue_capacity) {
             return Err(HostRejection::QueueOverflow);
         }
         if let RpcEnvelopeKind::Request { id, .. } = frame.envelope()
@@ -543,25 +542,16 @@ impl HostSessionKernel {
         let replay = if let RpcEnvelopeKind::Request { id, .. } = frame.classify()
             && let Some(request) = self.pending.get_mut(&id)
         {
-            match request.scheduled_disposition {
-                Some(RequestDisposition::HoldForProbe) => {
-                    return Ok(DispatchQueueOutcome::HeldForProbe { request_id: id });
-                }
-                Some(RequestDisposition::Replay) => {
-                    let attempts = request
-                        .replay_attempts
-                        .checked_add(1)
-                        .ok_or(HostRejection::ReplayBudgetExhausted)?;
-                    request.execution_knowledge = request
-                        .execution_knowledge
-                        .after_dispatch(RequestDisposition::Replay)
-                        .map_err(|_| HostRejection::InvalidExecutionState)?;
-                    request.replay_attempts = attempts;
-                    request.scheduled_disposition = None;
-                    true
-                }
-                _ => return Err(HostRejection::InvalidExecutionState),
+            if matches!(
+                request.attempt.scheduled(),
+                Some(RequestDisposition::HoldForProbe)
+            ) {
+                return Ok(DispatchQueueOutcome::HeldForProbe { request_id: id });
             }
+            if !request.attempt.redispatch() {
+                return Err(HostRejection::InvalidExecutionState);
+            }
+            true
         } else {
             false
         };
@@ -604,7 +594,7 @@ impl HostSessionKernel {
     pub fn has_in_flight_dispatches(&self) -> bool {
         self.pending
             .values()
-            .any(|request| request.scheduled_disposition.is_none())
+            .any(|request| request.attempt.scheduled().is_none())
     }
 
     /// Returns immutable pending invocation state by public request ID.
@@ -663,11 +653,8 @@ impl HostSessionKernel {
             method,
             sequence,
             frame: frame.clone(),
-            replay_contract,
+            attempt: Attempt::first(replay_contract),
             started_at: StdInstant::now(),
-            execution_knowledge: ExecutionKnowledge::InFlight,
-            replay_attempts: 0,
-            scheduled_disposition: None,
         };
         let _previous = self.pending.insert(id.clone(), request);
         Ok(id)
@@ -686,14 +673,12 @@ impl HostSessionKernel {
             .pending
             .get_mut(request_id)
             .ok_or(HostRejection::RequestNotPending)?;
-        let completed_knowledge = pending
-            .execution_knowledge
-            .after_terminal_outcome()
-            .map_err(|_| HostRejection::InvalidExecutionState)?;
         if pending.method.is_initialize() && self.session_phase != SessionPhase::Initializing {
             return Err(HostRejection::InvalidExecutionState);
         }
-        pending.execution_knowledge = completed_knowledge;
+        if !pending.attempt.finish() {
+            return Err(HostRejection::InvalidExecutionState);
+        }
         let request = self
             .pending
             .remove(request_id)
@@ -724,15 +709,7 @@ impl HostSessionKernel {
         let mut held_for_probe = Vec::new();
 
         for (request_id, mut request) in ordered {
-            request.execution_knowledge = request.execution_knowledge.after_worker_loss();
-            request.scheduled_disposition = None;
-            let allowance = ReplayAllowance::new(request.replay_attempts, budget.max_attempts);
-            let disposition = request_disposition(
-                request.execution_knowledge,
-                request.replay_contract,
-                None,
-                allowance,
-            );
+            let disposition = request.attempt.recover(None, budget.max_attempts);
             let reason = match disposition {
                 RequestDisposition::RejectReplayExhausted => {
                     Some(HostRejection::ReplayBudgetExhausted)
@@ -747,7 +724,11 @@ impl HostSessionKernel {
                     Some(HostRejection::InvalidExecutionState)
                 }
             };
-            let overflow = replay_frames.len() + self.queued_frames.len() >= budget.queue_capacity;
+            let overflow = !backlog::admits(
+                replay_frames.len(),
+                self.queued_frames.len(),
+                budget.queue_capacity,
+            );
             if let Some(reason) = reason.or(overflow.then_some(HostRejection::QueueOverflow)) {
                 if request.method.is_initialize() {
                     self.session_phase = SessionPhase::Cold;
@@ -755,13 +736,17 @@ impl HostSessionKernel {
                 }
                 rejected.push(RejectedReplay {
                     request_id,
-                    request,
-                    next_attempt: allowance.next_attempt(),
+                    next_attempt: ReplayAllowance::new(
+                        request.replay_attempts(),
+                        budget.max_attempts,
+                    )
+                    .next_attempt(),
                     reason,
+                    request,
                 });
                 continue;
             }
-            request.scheduled_disposition = Some(disposition);
+
             if disposition == RequestDisposition::HoldForProbe {
                 held_for_probe.push(request_id.clone());
             }
@@ -787,27 +772,11 @@ impl HostSessionKernel {
             .pending
             .get_mut(request_id)
             .ok_or(HostRejection::RequestNotPending)?;
-        if pending.scheduled_disposition != Some(RequestDisposition::HoldForProbe) {
-            return Err(HostRejection::InvalidExecutionState);
-        }
-        let disposition = request_disposition(
-            pending.execution_knowledge,
-            pending.replay_contract,
-            Some(resolution),
-            ReplayAllowance::new(pending.replay_attempts, max_attempts),
-        );
-        match disposition {
-            RequestDisposition::Replay => {
-                pending.scheduled_disposition = Some(RequestDisposition::Replay);
-                Ok(ProbeResolutionOutcome::ReplayAuthorized {
-                    request_id: request_id.clone(),
-                })
-            }
+        match pending.attempt.recover(Some(resolution), max_attempts) {
+            RequestDisposition::Replay => Ok(ProbeResolutionOutcome::ReplayAuthorized {
+                request_id: request_id.clone(),
+            }),
             RequestDisposition::CompleteFromProbe => {
-                pending.execution_knowledge = pending
-                    .execution_knowledge
-                    .after_completed_probe()
-                    .map_err(|_| HostRejection::InvalidExecutionState)?;
                 self.remove_queued_request(request_id);
                 let request = self
                     .pending
@@ -881,7 +850,7 @@ impl HostSessionKernel {
                 .pending
                 .remove(&id)
                 .map_or(ExecutionKnowledge::NotDispatched, |request| {
-                    request.execution_knowledge
+                    request.execution_knowledge()
                 });
             Some((id, knowledge))
         })
@@ -934,7 +903,7 @@ impl HostSessionKernelSnapshot {
                     "pending sequences must be unique and below the next sequence",
                 ));
             }
-            validate_scheduled_disposition(&snapshot)?;
+            let attempt = validate_scheduled_disposition(&snapshot, limits.max_replay_attempts)?;
             let frame = FramedMessage::parse(snapshot.frame)?;
             match frame.classify() {
                 RpcEnvelopeKind::Request { id, method }
@@ -957,12 +926,9 @@ impl HostSessionKernelSnapshot {
                     method: snapshot.method,
                     sequence: snapshot.sequence,
                     frame,
-                    replay_contract: snapshot.replay_contract,
+                    attempt,
                     started_at,
                     tool_call_meta,
-                    execution_knowledge: snapshot.execution_knowledge,
-                    replay_attempts: snapshot.replay_attempts,
-                    scheduled_disposition: snapshot.scheduled_disposition,
                 },
             );
             if previous.is_some() {
@@ -992,7 +958,7 @@ impl HostSessionKernelSnapshot {
                 }
                 if let Some(request) = pending.get(&id) {
                     if reached_client_backlog
-                        || request.scheduled_disposition.is_none()
+                        || request.attempt.scheduled().is_none()
                         || request.frame.payload() != frame.payload()
                         || last_recovery_sequence
                             .is_some_and(|sequence| sequence >= request.sequence)
@@ -1012,7 +978,7 @@ impl HostSessionKernelSnapshot {
             queued_frames.push_back(frame);
         }
         if pending.iter().any(|(id, request)| {
-            request.scheduled_disposition.is_some() && !scheduled_seen.contains(id)
+            request.attempt.scheduled().is_some() && !scheduled_seen.contains(id)
         }) {
             return Err(SnapshotError::Invariant(
                 "scheduled recovery request is absent from the queue",
@@ -1038,40 +1004,19 @@ impl HostSessionKernelSnapshot {
     }
 }
 
-fn validate_scheduled_disposition(snapshot: &PendingRequestSnapshot) -> Result<(), SnapshotError> {
-    let valid = match snapshot.scheduled_disposition {
-        None => matches!(
-            snapshot.execution_knowledge,
-            ExecutionKnowledge::InFlight | ExecutionKnowledge::OutcomeUnknown
-        ),
-        Some(RequestDisposition::Replay) => {
-            snapshot.execution_knowledge == ExecutionKnowledge::OutcomeUnknown
-                && matches!(
-                    snapshot.replay_contract,
-                    ReplayContract::Convergent | ReplayContract::ProbeRequired
-                )
-        }
-        Some(RequestDisposition::HoldForProbe) => {
-            snapshot.execution_knowledge == ExecutionKnowledge::OutcomeUnknown
-                && snapshot.replay_contract == ReplayContract::ProbeRequired
-        }
-        Some(
-            RequestDisposition::FirstDispatch
-            | RequestDisposition::AwaitTerminal
-            | RequestDisposition::Completed
-            | RequestDisposition::CompleteFromProbe
-            | RequestDisposition::RejectAmbiguousOutcome
-            | RequestDisposition::RejectReplayExhausted
-            | RequestDisposition::RejectUnexpectedProbeResolution,
-        ) => false,
-    };
-    if valid {
-        Ok(())
-    } else {
-        Err(SnapshotError::Invariant(
-            "pending execution state and scheduled disposition disagree",
-        ))
-    }
+fn validate_scheduled_disposition(
+    snapshot: &PendingRequestSnapshot,
+    maximum: u8,
+) -> Result<Attempt, SnapshotError> {
+    Attempt::restore(
+        snapshot.execution_knowledge,
+        snapshot.replay_contract,
+        snapshot.scheduled_disposition,
+        ReplayAllowance::new(snapshot.replay_attempts, maximum),
+    )
+    .ok_or(SnapshotError::Invariant(
+        "pending execution state and scheduled disposition disagree",
+    ))
 }
 
 fn validate_session_snapshot(
@@ -1488,6 +1433,14 @@ mod tests {
         divergent.pending[0].request_id = RequestId::number(73);
         assert!(matches!(
             divergent.restore(limits),
+            Err(SnapshotError::Invariant(_))
+        ));
+
+        // The count itself fits. The queued dispatch would spend a third attempt.
+        let mut spent = snapshot.clone();
+        spent.pending[0].replay_attempts = 2;
+        assert!(matches!(
+            spent.restore(limits),
             Err(SnapshotError::Invariant(_))
         ));
 

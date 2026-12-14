@@ -1,6 +1,8 @@
 //! Bounded, replay-safe session transitions. A selection has one active scope
 //! shared by all slots, but each slot retains its own private configuration.
 
+mod compaction;
+
 use crate::{FramedMessage, RpcEnvelopeKind, parse_tool_call_meta};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -200,12 +202,6 @@ pub fn record(
         return Err(invalid("session journal capacity exhausted"));
     }
 
-    for (index, rebased) in changes {
-        entries[index] = rebased;
-    }
-    if let Some(index) = replacement {
-        entries.remove(index);
-    }
-    entries.push(current);
+    compaction::publish(entries, current, replacement, changes);
     Ok(())
 }

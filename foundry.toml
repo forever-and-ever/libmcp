@@ -16,7 +16,7 @@ release-tested = [
 [[proofs]]
 name = "source"
 laws = ["source"]
-run = ["python3", "check.py", "deep"]
+run = ["bash", "scripts/check-source"]
 timeout-minutes = 45
 
 [[proofs]]

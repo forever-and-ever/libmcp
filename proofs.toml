@@ -1,0 +1,27 @@
+[replay]
+source = "crates/libmcp/src/replay.rs"
+verify = [
+    "ExecutionKnowledge::after_worker_loss",
+    "ExecutionKnowledge::after_dispatch",
+    "ExecutionKnowledge::after_terminal_outcome",
+    "ExecutionKnowledge::after_completed_probe",
+    "ReplayAllowance::new",
+    "ReplayAllowance::next_attempt",
+    "request_disposition",
+    "replay_or_exhausted",
+    "Attempt::first", "Attempt::restore", "Attempt::recover",
+    "Attempt::redispatch", "Attempt::finish",
+]
+
+[backlog]
+source = "crates/libmcp/src/host/backlog.rs"
+verify = ["admits"]
+translate = ["admits"]
+
+[compaction]
+source = "crates/libmcp/src/journal/compaction.rs"
+verify = ["selection", "restoration", "publish"]
+
+[restore]
+source = "crates/libmcp/src/supervisor/restore.rs"
+verify = ["Restore::begin", "Restore::next", "Restore::acknowledge", "Restore::authorizes"]

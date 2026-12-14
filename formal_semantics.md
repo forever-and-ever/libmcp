@@ -19,6 +19,26 @@ a theorem prover. Conformance consists of:
 The model covers one public MCP transport. Independent transports are separate
 machines.
 
+## Refinement
+
+A history is a finite sequence of labelled steps, including external effects
+that precede a lost reply. An observer fixes the projection of those steps.
+Two representations agree if they give the same observations and admit the
+same future observations under the same environment. Erasing a step is valid
+only if the observer cannot distinguish it, including by later interaction.
+
+For a concrete transition `edge(c,e,d)`, an abstraction `view` and an abstract
+update `step`, prove initialization and
+
+    edge(c,e,d) ⇒ view(d) = step(view(c), e).
+
+The label includes the choice made by the environment when the update would
+otherwise be nondeterministic. Prove admissibility of that label separately:
+making an arbitrary result part of the input does not justify it. At a
+handoff, the producer establishes the consumer's premise for the same label.
+[The finite-history theorems](proofs/history.rs) lift these local obligations
+to every prefix and continuation. They do not assert progress.
+
 ## Vocabulary
 
 Names are fixed as follows.
@@ -82,11 +102,12 @@ Business execution is a partial relation:
 ⟦i⟧ ⊆ (Σ × Ω) × (V × Σ × Ω × L)
 ```
 
-where `L` is the set of live obligations left after the response: processes,
+for **completed** executions. Here `L` is the set of live obligations left after the response: processes,
 locks, leases, subscriptions, temporary artifacts, or other resources whose
-lifetime is not exhausted by returning `V`. The relation admits
-nondeterminism, concurrent changes to `Ω`, worker failure, and prefixes that
-produce effects without producing `V`.
+lifetime is not exhausted by returning `V`. A full execution is a trace of world and session transitions, interleaved
+with environment actions. Every finite prefix, including one ending in a
+worker failure without `V`, is a history. The relation above projects only
+traces with a return value.
 
 `obs_D(Ω)` projects the externally distinguishable state of effect domain `D`.
 Two worlds are equivalent for footprint `F ⊆ D`, written `Ω ≈_F Ω′`, when
@@ -589,13 +610,16 @@ its sequential denotation, and checkpoint restore is atomic and version-
 compatible. At activation, the candidate session state denotes the same
 successful public transition prefix as the incumbent at the fence.
 
-**Sketch.** A transition enters the journal only after a successful worker
-response and before its public response. Thus the journal is a prefix of
-successful public transitions. The fence stops further incumbent transitions
-before restoration. Sequential replay, or atomic checkpoint restore, produces
-the same `Σ` by premise. Failure activates nothing. Success activates only
-after the equality witness. Therefore the candidate begins from the same
-logical prefix.
+**Sketch.** Let `h` be the successful transitions up to the quiescent fence.
+A transition enters the journal after worker success and before the public
+reply. For each admission prove that the updated journal denotes the old
+logical state advanced by that transition. An unsuccessful admission cannot
+certify that prefix. By induction the journal denotes the fold of `h`; it
+need not be a literal prefix. For a selector the observer retains the last
+configuration of each slot, the last selected slot and the common resolved
+scope. The order of other tools must be preserved; each tool must justify
+independence from the omitted transitions. Successful restoration therefore
+agrees under every continuation. A failed restore activates nothing.
 
 ### Theorem 8. Public Transport Survives Business-Worker Faults
 

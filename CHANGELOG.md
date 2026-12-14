@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- reject recovery capsules that reserve a replay beyond their budget or
+  report a replay for a single-attempt invocation
+- verify dispatch, restoration, queue capacity and journal compaction in the
+  source gate with verus-1337
 - restore journaled selections in their current scope without losing per-slot
   configuration; expose rejected generation and failure stage to catalog subscribers
 

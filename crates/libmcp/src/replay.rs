@@ -1,12 +1,19 @@
 //! Replay contracts for request surfaces.
 
+#[cfg(not(verus_keep_ghost))]
 use schemars::JsonSchema;
+#[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
+#[cfg(not(verus_keep_ghost))]
 use thiserror::Error;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 /// What the host knows about one invocation's execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize, JsonSchema))]
+#[cfg_attr(not(verus_keep_ghost), serde(rename_all = "snake_case"))]
 pub enum ExecutionKnowledge {
     /// The invocation definitely has not reached a worker.
     NotDispatched,
@@ -20,6 +27,12 @@ pub enum ExecutionKnowledge {
 
 impl ExecutionKnowledge {
     /// Applies loss of the active worker without inventing execution evidence.
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures
+            #![verifier::proof_note("Loss preserves dispatch and completion knowledge but destroys in-flight certainty")]
+            (out is OutcomeUnknown) == (self is InFlight || self is OutcomeUnknown),
+            !(self is InFlight) ==> out == self,
+    ))]
     pub const fn after_worker_loss(self) -> Self {
         match self {
             Self::InFlight => Self::OutcomeUnknown,
@@ -28,6 +41,13 @@ impl ExecutionKnowledge {
     }
 
     /// Applies a dispatch authorized by the recovery decision table.
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures
+            #![verifier::proof_note("Only first dispatch or authorized repetition can enter flight")]
+            (out is Ok) == ((self is NotDispatched && disposition is FirstDispatch)
+                || (self is OutcomeUnknown && disposition is Replay)),
+            out is Ok ==> out->Ok_0 is InFlight,
+    ))]
     pub fn after_dispatch(
         self,
         disposition: RequestDisposition,
@@ -43,6 +63,12 @@ impl ExecutionKnowledge {
     }
 
     /// Records one observed terminal worker outcome.
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures
+            #![verifier::proof_note("Complete a dispatched invocation once")]
+            (out is Ok) == (self is InFlight || self is OutcomeUnknown),
+            out is Ok ==> out->Ok_0 is Completed,
+    ))]
     pub fn after_terminal_outcome(self) -> Result<Self, ExecutionTransitionError> {
         if matches!(self, Self::InFlight | Self::OutcomeUnknown) {
             Ok(Self::Completed)
@@ -55,8 +81,14 @@ impl ExecutionKnowledge {
     }
 
     /// Applies a consumer probe that proves the prior attempt completed.
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures
+            #![verifier::proof_note("A probe settles only an uncertain outcome")]
+            (out is Ok) == (self is OutcomeUnknown),
+            out is Ok ==> out->Ok_0 is Completed,
+    ))]
     pub fn after_completed_probe(self) -> Result<Self, ExecutionTransitionError> {
-        if self == Self::OutcomeUnknown {
+        if matches!(self, Self::OutcomeUnknown) {
             Ok(Self::Completed)
         } else {
             Err(ExecutionTransitionError {
@@ -68,8 +100,10 @@ impl ExecutionKnowledge {
 }
 
 /// Replay legality for a request surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize, JsonSchema))]
+#[cfg_attr(not(verus_keep_ghost), serde(rename_all = "snake_case"))]
 pub enum ReplayContract {
     /// Repeated execution converges on the same observable outcome.
     Convergent,
@@ -80,8 +114,10 @@ pub enum ReplayContract {
 }
 
 /// Consumer evidence resolving a `ProbeRequired` ambiguous outcome.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize, JsonSchema))]
+#[cfg_attr(not(verus_keep_ghost), serde(rename_all = "snake_case"))]
 pub enum ProbeResolution {
     /// The prior attempt is known to have completed and must not run again.
     AlreadyCompleted,
@@ -90,14 +126,23 @@ pub enum ProbeResolution {
 }
 
 /// Replay attempt accounting for one invocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize, JsonSchema))]
 pub struct ReplayAllowance {
     attempts_used: u8,
     max_attempts: u8,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ReplayAllowance {
     /// Constructs replay accounting from attempts actually dispatched.
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures
+            #![verifier::proof_note("Credit measures the remaining attempts, including excessive usage")]
+            out.spent() == attempts_used as int,
+            out.credit() == max_attempts as int - attempts_used as int,
+    ))]
     pub const fn new(attempts_used: u8, max_attempts: u8) -> Self {
         Self {
             attempts_used,
@@ -116,6 +161,12 @@ impl ReplayAllowance {
     }
 
     /// Returns the next attempt number without consuming it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures
+            #![verifier::proof_note("An attempt exists exactly under budget and never wraps")]
+            (out is Some) == (self.credit() > 0),
+            out is Some ==> (out->Some_0) as int == self.spent() + 1,
+    ))]
     pub const fn next_attempt(self) -> Option<u8> {
         match self.attempts_used.checked_add(1) {
             Some(next) if next <= self.max_attempts => Some(next),
@@ -125,8 +176,10 @@ impl ReplayAllowance {
 }
 
 /// Total request disposition produced by the recovery law.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize, Deserialize, JsonSchema))]
+#[cfg_attr(not(verus_keep_ghost), serde(rename_all = "snake_case"))]
 pub enum RequestDisposition {
     /// Dispatch a request that definitely never reached a worker.
     FirstDispatch,
@@ -149,14 +202,62 @@ pub enum RequestDisposition {
 }
 
 /// Invalid application of a request disposition to execution knowledge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[error("cannot apply {disposition:?} to invocation in {knowledge:?}")]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Error))]
+#[cfg_attr(
+    not(verus_keep_ghost),
+    error("cannot apply {disposition:?} to invocation in {knowledge:?}")
+)]
 pub struct ExecutionTransitionError {
     knowledge: ExecutionKnowledge,
     disposition: RequestDisposition,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+impl ReplayAllowance {
+    pub closed spec fn spent(self) -> int { self.attempts_used as int }
+    pub closed spec fn credit(self) -> int { self.max_attempts as int - self.spent() }
+}
+
+/// The authority to repeat is independent of remaining capacity.
+pub open spec fn repeatable(contract: ReplayContract, evidence: Option<ProbeResolution>) -> bool {
+    (contract is Convergent && evidence is None)
+    || (contract is ProbeRequired && evidence == Some(ProbeResolution::SafeToReplay))
+}
+
+pub open spec fn disposition(
+    k: ExecutionKnowledge, c: ReplayContract, evidence: Option<ProbeResolution>,
+    credit: int, decision: RequestDisposition,
+) -> bool {
+    let unknown = k is OutcomeUnknown;
+    let ordinary = evidence is None;
+    let probing = unknown && c is ProbeRequired;
+    match decision {
+        RequestDisposition::FirstDispatch => ordinary && k is NotDispatched,
+        RequestDisposition::AwaitTerminal => ordinary && k is InFlight,
+        RequestDisposition::Completed => ordinary && k is Completed,
+        RequestDisposition::Replay => unknown && repeatable(c, evidence) && credit > 0,
+        RequestDisposition::HoldForProbe => probing && ordinary,
+        RequestDisposition::CompleteFromProbe =>
+            probing && evidence == Some(ProbeResolution::AlreadyCompleted),
+        RequestDisposition::RejectAmbiguousOutcome => ordinary && unknown && c is NeverReplay,
+        RequestDisposition::RejectReplayExhausted =>
+            unknown && repeatable(c, evidence) && credit <= 0,
+        RequestDisposition::RejectUnexpectedProbeResolution => !ordinary && !probing,
+    }
+}
+}
+
 /// Computes the request disposition independently of process recovery policy.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        #![verifier::proof_note("Return exactly the disposition admitted by execution knowledge, evidence and credit")]
+        disposition(knowledge, contract, probe_resolution, allowance.credit(), out),
+        forall|d: RequestDisposition| #[trigger] disposition(knowledge, contract,
+            probe_resolution, allowance.credit(), d) ==> d == out,
+))]
 pub const fn request_disposition(
     knowledge: ExecutionKnowledge,
     contract: ReplayContract,
@@ -186,6 +287,12 @@ pub const fn request_disposition(
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        #![verifier::proof_note("Capacity can veto an authorized attempt, not grant one")]
+        (out is Replay) == (allowance.credit() > 0),
+        (out is RejectReplayExhausted) == (allowance.credit() <= 0),
+))]
 const fn replay_or_exhausted(allowance: ReplayAllowance) -> RequestDisposition {
     if allowance.next_attempt().is_some() {
         RequestDisposition::Replay
@@ -194,122 +301,227 @@ const fn replay_or_exhausted(allowance: ReplayAllowance) -> RequestDisposition {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        ExecutionKnowledge, ProbeResolution, ReplayAllowance, ReplayContract, RequestDisposition,
-        request_disposition,
-    };
+/// Every live dispatch belongs to exactly one of these phases. A queued
+/// retry retains its credit until the host takes it across the write boundary.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    Flying,
+    Uncertain,
+    Held,
+    Armed,
+    Settled,
+}
 
-    const AVAILABLE: ReplayAllowance = ReplayAllowance::new(0, 1);
-    const EXHAUSTED: ReplayAllowance = ReplayAllowance::new(1, 1);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug)]
+pub(crate) struct Attempt {
+    contract: ReplayContract,
+    used: u8,
+    phase: Phase,
+}
 
-    #[test]
-    fn steady_execution_states_ignore_replay_contract() {
-        for contract in [
-            ReplayContract::Convergent,
-            ReplayContract::ProbeRequired,
-            ReplayContract::NeverReplay,
-        ] {
-            assert_eq!(
-                request_disposition(ExecutionKnowledge::NotDispatched, contract, None, EXHAUSTED,),
-                RequestDisposition::FirstDispatch
-            );
-            assert_eq!(
-                request_disposition(ExecutionKnowledge::InFlight, contract, None, AVAILABLE,),
-                RequestDisposition::AwaitTerminal
-            );
-            assert_eq!(
-                request_disposition(ExecutionKnowledge::Completed, contract, None, AVAILABLE,),
-                RequestDisposition::Completed
-            );
+#[cfg(verus_keep_ghost)]
+verus! {
+impl Attempt {
+    pub(crate) closed spec fn sound(&self) -> bool {
+        &&& self.contract is NeverReplay ==> self.used == 0
+        &&& self.phase is Armed ==> !(self.contract is NeverReplay) && self.used < 255
+        &&& self.phase is Held ==> self.contract is ProbeRequired
+    }
+
+    pub(crate) closed spec fn policy(&self) -> ReplayContract { self.contract }
+    pub(crate) closed spec fn count(&self) -> int { self.used as int }
+    pub(crate) closed spec fn state(&self) -> ExecutionKnowledge {
+        match self.phase {
+            Phase::Flying => ExecutionKnowledge::InFlight,
+            Phase::Settled => ExecutionKnowledge::Completed,
+            _ => ExecutionKnowledge::OutcomeUnknown,
+        }
+    }
+    pub(crate) closed spec fn queue(&self) -> Option<RequestDisposition> {
+        match self.phase {
+            Phase::Armed => Some(RequestDisposition::Replay),
+            Phase::Held => Some(RequestDisposition::HoldForProbe),
+            _ => None,
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Attempt {
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures
+            #![verifier::proof_note("First dispatch binds the policy without spending replay credit")]
+            out.sound(), out.policy() == contract, out.count() == 0,
+            out.state() is InFlight, out.queue() is None,
+    ))]
+    pub(crate) const fn first(contract: ReplayContract) -> Self {
+        Self {
+            contract,
+            used: 0,
+            phase: Phase::Flying,
         }
     }
 
-    #[test]
-    fn ambiguous_outcomes_obey_contract_evidence_and_budget() {
-        let unknown = ExecutionKnowledge::OutcomeUnknown;
-        assert_eq!(
-            request_disposition(unknown, ReplayContract::Convergent, None, AVAILABLE),
-            RequestDisposition::Replay
-        );
-        assert_eq!(
-            request_disposition(unknown, ReplayContract::Convergent, None, EXHAUSTED),
-            RequestDisposition::RejectReplayExhausted
-        );
-        assert_eq!(
-            request_disposition(unknown, ReplayContract::ProbeRequired, None, AVAILABLE),
-            RequestDisposition::HoldForProbe
-        );
-        assert_eq!(
-            request_disposition(
-                unknown,
-                ReplayContract::ProbeRequired,
-                Some(ProbeResolution::AlreadyCompleted),
-                AVAILABLE,
-            ),
-            RequestDisposition::CompleteFromProbe
-        );
-        assert_eq!(
-            request_disposition(
-                unknown,
-                ReplayContract::ProbeRequired,
-                Some(ProbeResolution::SafeToReplay),
-                AVAILABLE,
-            ),
-            RequestDisposition::Replay
-        );
-        assert_eq!(
-            request_disposition(unknown, ReplayContract::NeverReplay, None, AVAILABLE),
-            RequestDisposition::RejectAmbiguousOutcome
-        );
+    /// The capsule must come from the host. This checks state, not provenance.
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures
+            #![verifier::proof_note("Restore exactly coherent pending states with credit for a reserved replay")]
+            (out is Some) == (allowance.credit() >= 0
+                && (contract is NeverReplay ==> allowance.spent() == 0)
+                && (knowledge is InFlight || knowledge is OutcomeUnknown)
+                && (scheduled is Some ==> knowledge is OutcomeUnknown
+                    && (scheduled == Some(RequestDisposition::HoldForProbe) && contract is ProbeRequired
+                        || scheduled == Some(RequestDisposition::Replay)
+                            && !(contract is NeverReplay) && allowance.credit() > 0))),
+            out is Some ==> {
+                let a = out->Some_0;
+                a.sound() && a.state() == knowledge && a.policy() == contract
+                    && a.queue() == scheduled && a.count() == allowance.spent()
+            },
+    ))]
+    pub(crate) const fn restore(
+        knowledge: ExecutionKnowledge,
+        contract: ReplayContract,
+        scheduled: Option<RequestDisposition>,
+        allowance: ReplayAllowance,
+    ) -> Option<Self> {
+        let used = allowance.attempts_used;
+        if used > allowance.max_attempts
+            || (matches!(contract, ReplayContract::NeverReplay) && used != 0)
+        {
+            return None;
+        }
+        let phase = match (knowledge, scheduled) {
+            (ExecutionKnowledge::InFlight, None) => Phase::Flying,
+            (ExecutionKnowledge::OutcomeUnknown, None) => Phase::Uncertain,
+            (ExecutionKnowledge::OutcomeUnknown, Some(RequestDisposition::Replay))
+                if !matches!(contract, ReplayContract::NeverReplay)
+                    && used < allowance.max_attempts =>
+            {
+                Phase::Armed
+            }
+            (ExecutionKnowledge::OutcomeUnknown, Some(RequestDisposition::HoldForProbe))
+                if matches!(contract, ReplayContract::ProbeRequired) =>
+            {
+                Phase::Held
+            }
+            _ => return None,
+        };
+        Some(Self {
+            contract,
+            used,
+            phase,
+        })
     }
 
-    #[test]
-    fn probe_evidence_cannot_authorize_an_unrelated_invocation() {
-        assert_eq!(
-            request_disposition(
-                ExecutionKnowledge::OutcomeUnknown,
-                ReplayContract::NeverReplay,
-                Some(ProbeResolution::SafeToReplay),
-                AVAILABLE,
-            ),
-            RequestDisposition::RejectUnexpectedProbeResolution
-        );
-        assert_eq!(
-            request_disposition(
-                ExecutionKnowledge::NotDispatched,
-                ReplayContract::ProbeRequired,
-                Some(ProbeResolution::SafeToReplay),
-                AVAILABLE,
-            ),
-            RequestDisposition::RejectUnexpectedProbeResolution
-        );
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == self.policy()))]
+    pub(crate) const fn contract(&self) -> ReplayContract {
+        self.contract
     }
 
-    #[test]
-    fn state_transitions_reject_unauthorized_replay_and_double_completion() {
-        assert_eq!(
-            ExecutionKnowledge::NotDispatched.after_dispatch(RequestDisposition::FirstDispatch),
-            Ok(ExecutionKnowledge::InFlight)
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out as int == self.count()))]
+    pub(crate) const fn used(&self) -> u8 {
+        self.used
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == self.state()))]
+    pub(crate) const fn knowledge(&self) -> ExecutionKnowledge {
+        match self.phase {
+            Phase::Flying => ExecutionKnowledge::InFlight,
+            Phase::Settled => ExecutionKnowledge::Completed,
+            Phase::Held | Phase::Uncertain | Phase::Armed => ExecutionKnowledge::OutcomeUnknown,
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == self.queue()))]
+    pub(crate) const fn scheduled(&self) -> Option<RequestDisposition> {
+        match self.phase {
+            Phase::Armed => Some(RequestDisposition::Replay),
+            Phase::Held => Some(RequestDisposition::HoldForProbe),
+            Phase::Flying | Phase::Uncertain | Phase::Settled => None,
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires old(self).sound(),
+        ensures
+            #![verifier::proof_note("Only loss or evidence for a held probe may schedule work; neither spends credit")]
+            final(self).sound(), final(self).count() == old(self).count(),
+            final(self).policy() == old(self).policy(),
+            old(self).state() is Completed ==> final(self).state() is Completed,
+            if evidence is Some && old(self).queue() != Some(RequestDisposition::HoldForProbe) {
+                out is RejectUnexpectedProbeResolution && *final(self) == *old(self)
+            } else {
+                let k = if old(self).state() is InFlight { ExecutionKnowledge::OutcomeUnknown }
+                        else { old(self).state() };
+                &&& disposition(k, old(self).policy(), evidence, maximum as int - old(self).count(), out)
+                &&& final(self).queue() == if out is Replay || out is HoldForProbe { Some(out) } else { None }
+                &&& final(self).state() == if out is CompleteFromProbe { ExecutionKnowledge::Completed } else { k }
+                &&& out is Replay ==> old(self).count() < maximum
+                    && repeatable(old(self).policy(), evidence)
+            },
+    ))]
+    pub(crate) fn recover(
+        &mut self,
+        evidence: Option<ProbeResolution>,
+        maximum: u8,
+    ) -> RequestDisposition {
+        if evidence.is_some() && !matches!(self.phase, Phase::Held) {
+            return RequestDisposition::RejectUnexpectedProbeResolution;
+        }
+        let disposition = request_disposition(
+            self.knowledge().after_worker_loss(),
+            self.contract,
+            evidence,
+            ReplayAllowance::new(self.used, maximum),
         );
-        assert!(
-            ExecutionKnowledge::OutcomeUnknown
-                .after_dispatch(RequestDisposition::FirstDispatch)
-                .is_err()
-        );
-        assert_eq!(
-            ExecutionKnowledge::InFlight.after_worker_loss(),
-            ExecutionKnowledge::OutcomeUnknown
-        );
-        assert_eq!(
-            ExecutionKnowledge::OutcomeUnknown.after_terminal_outcome(),
-            Ok(ExecutionKnowledge::Completed)
-        );
-        assert!(
-            ExecutionKnowledge::Completed
-                .after_terminal_outcome()
-                .is_err()
-        );
+        self.phase = match disposition {
+            RequestDisposition::Replay => Phase::Armed,
+            RequestDisposition::HoldForProbe => Phase::Held,
+            RequestDisposition::CompleteFromProbe | RequestDisposition::Completed => Phase::Settled,
+            _ => Phase::Uncertain,
+        };
+        disposition
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires old(self).sound(),
+        ensures
+            #![verifier::proof_note("Dispatch spends one grant exactly once and cannot repeat single-attempt work")]
+            final(self).sound(), final(self).policy() == old(self).policy(),
+            out == (old(self).queue() == Some(RequestDisposition::Replay)),
+            out ==> !(old(self).policy() is NeverReplay) && final(self).queue() is None
+                && final(self).state() is InFlight && final(self).count() == old(self).count() + 1,
+            !out ==> *final(self) == *old(self),
+    ))]
+    pub(crate) fn redispatch(&mut self) -> bool {
+        if !matches!(self.phase, Phase::Armed) {
+            return false;
+        }
+        let Some(used) = self.used.checked_add(1) else {
+            return false;
+        };
+        self.used = used;
+        self.phase = Phase::Flying;
+        true
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires old(self).sound(),
+        ensures
+            #![verifier::proof_note("The first terminal response consumes every outstanding grant")]
+            final(self).sound(), final(self).count() == old(self).count(),
+            final(self).policy() == old(self).policy(), final(self).queue() is None,
+            out == !(old(self).state() is Completed), final(self).state() is Completed,
+    ))]
+    pub(crate) fn finish(&mut self) -> bool {
+        if matches!(self.phase, Phase::Settled) {
+            return false;
+        }
+        self.phase = Phase::Settled;
+        true
     }
 }

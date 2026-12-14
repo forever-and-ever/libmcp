@@ -50,6 +50,7 @@ def main() -> None:
         return
 
     run("fmt", commands["format_command"])
+    run("proofs", ["python3", "proofs/verify.py"])
     run("clippy", commands["clippy_command"])
     run("test", commands["test_command"])
 

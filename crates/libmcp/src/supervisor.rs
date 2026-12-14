@@ -1,5 +1,8 @@
 //! Stable public MCP host with disposable full-MCP business workers.
 
+mod restore;
+
+use self::restore::Restore;
 use crate::{
     DispatchQueueOutcome, EffectRecovery, FrameLimit, FrameReadOutcome, FramedMessage,
     HostRejection, HostSessionKernel, LIBMCP_HANDOFF_SOCKET_ENV, LIBMCP_RELEASE_CHANNEL_ENV,
@@ -314,7 +317,7 @@ enum InternalAction {
     ActiveCatalog,
     CandidateInitialize,
     CandidateCatalog,
-    RestoreJournal { index: usize },
+    RestoreJournal(Restore),
 }
 
 #[derive(Debug)]
@@ -747,7 +750,9 @@ impl Supervisor {
                     candidate.worker.version = worker_version(&frame);
                 }
                 if self.kernel.session_phase() == SessionPhase::AwaitingInitialized {
-                    return self.activate_candidate(stdout).await;
+                    return self
+                        .activate_candidate(Restore::begin(internal.worker, 0), stdout)
+                        .await;
                 }
                 if let Err(error) = self.seed_candidate_catalog().await {
                     return self.reject_candidate(&error.to_string(), stdout).await;
@@ -773,13 +778,14 @@ impl Supervisor {
                 candidate.deadline = Instant::now() + CATALOG_REFRESH_GRACE;
                 self.on_candidate_ready(catalog, stdout).await
             }
-            InternalAction::RestoreJournal { index } => {
-                if !journal::successful(&frame) {
+            InternalAction::RestoreJournal(cursor) => {
+                let Some(cursor) = cursor.acknowledge(internal.worker, journal::successful(&frame))
+                else {
                     return self
                         .reject_candidate("candidate rejected session journal", stdout)
                         .await;
-                }
-                self.continue_restore(index + 1, stdout).await
+                };
+                self.continue_restore(cursor, stdout).await
             }
         }
     }
@@ -843,12 +849,12 @@ impl Supervisor {
     where
         W: AsyncWrite + Unpin,
     {
+        let Some(candidate) = self.candidate.as_ref() else {
+            return Ok(());
+        };
         if self.phase != RolloverPhase::Draining
             || self.incumbent_busy()
-            || !self
-                .candidate
-                .as_ref()
-                .is_some_and(|c| matches!(c.stage, CandidateStage::Ready))
+            || !matches!(candidate.stage, CandidateStage::Ready)
         {
             return Ok(());
         }
@@ -860,20 +866,21 @@ impl Supervisor {
                 )
                 .await;
         }
-        self.continue_restore(0, stdout).await
+        let cursor = Restore::begin(candidate.worker.token, self.journal.entries.len());
+        self.continue_restore(cursor, stdout).await
     }
 
     async fn continue_restore<W>(
         &mut self,
-        index: usize,
+        cursor: Restore,
         stdout: &mut W,
     ) -> Result<(), SupervisorError>
     where
         W: AsyncWrite + Unpin,
     {
-        if index >= self.journal.entries.len() {
-            return self.activate_candidate(stdout).await;
-        }
+        let Some(index) = cursor.next() else {
+            return self.activate_candidate(cursor, stdout).await;
+        };
         let Some(candidate) = self.candidate.as_mut() else {
             return Ok(());
         };
@@ -886,7 +893,7 @@ impl Supervisor {
             id,
             InternalRequest {
                 worker: token,
-                action: InternalAction::RestoreJournal { index },
+                action: InternalAction::RestoreJournal(cursor),
             },
         );
         if let Err(error) = self.send_worker(token, serialize(&frame)?).await {
@@ -895,14 +902,27 @@ impl Supervisor {
         Ok(())
     }
 
-    async fn activate_candidate<W>(&mut self, stdout: &mut W) -> Result<(), SupervisorError>
+    async fn activate_candidate<W>(
+        &mut self,
+        cursor: Restore,
+        stdout: &mut W,
+    ) -> Result<(), SupervisorError>
     where
         W: AsyncWrite + Unpin,
     {
         // An unsolicited callback can arrive while the successor restores its journal.
-        if self.incumbent_busy() {
+        let Some(candidate) = self.candidate.as_ref() else {
+            return Ok(());
+        };
+        if !cursor.authorizes(
+            candidate.worker.token,
+            self.journal.entries.len(),
+            self.journal.pinned,
+            self.kernel.has_in_flight_dispatches(),
+            self.active_callbacks(),
+        ) {
             return self
-                .reject_candidate("incumbent still owns a callback", stdout)
+                .reject_candidate("candidate lacks exclusive restored state", stdout)
                 .await;
         }
         let Some(candidate) = self.candidate.take() else {
