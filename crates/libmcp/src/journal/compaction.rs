@@ -130,6 +130,58 @@ pub proof fn selection<T, V>(s: Seq<T>, e: Selection<T>, read: spec_fn(T) -> Opt
     }
 }
 
+/// A field change may be necessary for a frame even if a later write
+/// hides that field. Every retained frame must be independently loadable.
+proof fn conditioned<T>(s:Seq<T>, u:Seq<(usize,T)>, i:int, ready:spec_fn(T)->bool)
+    requires
+        indices(s.len(),u), 0 <= i < s.len(),
+        forall|j:int| 0 <= j < u.len() ==> ready((#[trigger] u[j]).1),
+        ready(s[i]) || exists|j:int| 0 <= j < u.len() && (#[trigger] u[j]).0 == i,
+    ensures rebase(s,u).len() == s.len(), ready(rebase(s,u)[i]),
+    decreases u.len(),
+{
+    if u.len() > 0 {
+        let k = u.len()-1;
+        let (r,t) = u[k];
+        assert(u.last() == u[k]);
+        let a = s.update(r as int,t);
+        let v = u.drop_last();
+        assert forall|j:int| 0 <= j < v.len() implies
+            (#[trigger] v[j]).0 < a.len() && ready(v[j].1) by {
+            assert(v[j] == u[j]);
+        }
+        if !ready(a[i]) {
+            let j = choose|j:int| 0 <= j < u.len() && (#[trigger] u[j]).0 == i;
+            assert(j < k);
+            assert(v[j].0 == i);
+        }
+        conditioned(a,v,i,ready);
+    }
+}
+
+pub proof fn loadable<T>(s:Seq<T>, e:Selection<T>, ready:spec_fn(T)->bool)
+    requires
+        valid(s.len(),e), ready(e.0),
+        forall|j:int| 0 <= j < e.2.len() ==> ready((#[trigger] e.2[j]).1),
+        forall|i:int| 0 <= i < s.len() && !(e.1 is Some && e.1->Some_0 == i)
+            ==> ready(#[trigger] s[i]) || exists|j:int| 0 <= j < e.2.len() && (#[trigger] e.2[j]).0 == i,
+    ensures
+        #![verifier::proof_note("Every replay frame meets the loader premise, not merely the last writer")]
+        forall|i:int| 0 <= i < compact(s,e).len() ==> ready(#[trigger] compact(s,e)[i]),
+{
+    let t = rebase(s,e.2);
+    rebased(s,e.2,|_:T| Option::<bool>::None);
+    if let Some(d) = e.1 { t.remove_ensures(d as int); }
+    assert forall|i:int| 0 <= i < compact(s,e).len() implies ready(#[trigger] compact(s,e)[i]) by {
+        if i < compact(s,e).len()-1 {
+            let j = if e.1 is Some && e.1->Some_0 <= i { i+1 } else { i };
+            assert(compact(s,e)[i] == t[j]);
+            assert(ready(s[j]) || exists|k:int| 0 <= k < e.2.len() && (#[trigger] e.2[k]).0 == j);
+            conditioned(s,e.2,j,ready);
+        }
+    }
+}
+
 /// A compacted journal can replace the entire successful prefix. The suffix
 /// may use the same slots again and need not fit in a single journal.
 pub proof fn restoration<T, V>(
@@ -156,6 +208,227 @@ pub proof fn restoration<T, V>(
     history::resume(None, accepted, view(journals.last()), future, step);
 }
 
+}
+
+/// Each choice concerns a single original frame. Costs are measured after
+/// normalization; a superseded slot contributes no bytes to the new journal.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) enum Change<T> {
+    Keep(usize),
+    Retire,
+    Rebase(T, usize),
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) enum Refusal<E> {
+    Full,
+    Duplicate,
+    Invalid(E),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+pub(super) open spec fn charge<T>(c: Change<T>) -> nat {
+    match c {
+        Change::Keep(n) | Change::Rebase(_,n) => n as nat,
+        Change::Retire => 0,
+    }
+}
+
+pub(super) open spec fn cost<T>(ds:Seq<Change<T>>) -> nat
+    decreases ds.len(),
+{
+    if ds.len() == 0 { 0 } else { cost(ds.drop_last()) + charge(ds.last()) }
+}
+
+pub(super) open spec fn revision<T>(d:Change<T>) -> T
+    recommends d is Rebase,
+{
+    match d { Change::Rebase(t,_) => t, _ => arbitrary() }
+}
+
+pub(super) open spec fn staged<T>(ds:Seq<Change<T>>, retired:Option<usize>, u:Seq<(usize,T)>) -> bool {
+    &&& retired is Some ==> retired->Some_0 < ds.len()
+    &&& forall|i:int| 0 <= i < ds.len() ==>
+        ((#[trigger] ds[i] is Retire) == (retired is Some && retired->Some_0 == i))
+    &&& forall|j:int| 0 <= j < u.len() ==> {
+        let (i,t) = #[trigger] u[j];
+        &&& i < ds.len()
+        &&& ds[i as int] is Rebase && revision(ds[i as int]) == t
+    }
+    &&& forall|i:int| 0 <= i < ds.len() && #[trigger] ds[i] is Rebase ==>
+        exists|j:int| 0 <= j < u.len() && (#[trigger] u[j]).0 == i
+}
+
+#[verifier::prophetic]
+pub(super) open spec fn inspected<T,E,F:Fn(&T)->Result<Change<T>,E>>(
+    s:Seq<T>, f:F, ds:Seq<Change<T>>,
+) -> bool {
+    ds.len() <= s.len() && forall|i:int| 0 <= i < ds.len() ==>
+        call_ensures(f,(&s[i],),Ok(#[trigger] ds[i]))
+}
+
+#[verifier::prophetic]
+pub(super) open spec fn accepted<T,E,F:Fn(&T)->Result<Change<T>,E>>(
+    s:Seq<T>, t:Seq<T>, current:T, size:nat, budget:nat, limit:nat, f:F,
+) -> bool {
+    &&& t.len() <= limit
+    &&& exists|ds:Seq<Change<T>>, retired:Option<usize>, u:Seq<(usize,T)>|
+        #[trigger] staged(ds,retired,u) && inspected(s,f,ds) && ds.len() == s.len()
+        && size + cost(ds) <= budget
+        && valid(s.len(),(current,retired,u))
+        && t == compact(s,(current,retired,u))
+}
+
+#[verifier::prophetic]
+pub(super) open spec fn refused<T,E,F:Fn(&T)->Result<Change<T>,E>>(
+    s:Seq<T>, size:nat, budget:nat, limit:nat, f:F, reason:Refusal<E>,
+) -> bool {
+    match reason {
+        Refusal::Full => s.len() > limit || size > budget ||
+            exists|ds:Seq<Change<T>>| #[trigger] inspected(s,f,ds)
+                && (size + cost(ds) > budget ||
+                    (ds.len() == s.len() >= limit && forall|i:int| 0 <= i < ds.len()
+                        ==> !(#[trigger] ds[i] is Retire))),
+        Refusal::Duplicate => exists|ds:Seq<Change<T>>| #[trigger] inspected(s,f,ds) &&
+            exists|j:int| 0 <= j < ds.len()-1 && #[trigger] ds[j] is Retire && ds.last() is Retire,
+        Refusal::Invalid(error) => exists|i:int| 0 <= i < s.len() &&
+            call_ensures(f,(&(#[trigger] s[i]),),Err(error)),
+    }
+}
+
+proof fn stage<T>(
+    ds:Seq<Change<T>>, retired:Option<usize>, u:Seq<(usize,T)>, c:Change<T>, n:usize,
+)
+    requires staged(ds,retired,u), n == ds.len(), c is Retire ==> retired is None,
+    ensures staged(ds.push(c), if c is Retire { Some(n) } else { retired },
+        if c is Rebase { u.push((n,revision(c))) } else {u}),
+{
+    let after = ds.push(c);
+    let v = if c is Rebase { u.push((n,revision(c))) } else {u};
+    assert forall|j:int| 0 <= j < v.len() implies {
+        let (i,t) = #[trigger] v[j];
+        &&& i < after.len()
+        &&& after[i as int] is Rebase && revision(after[i as int]) == t
+    } by {
+        if j < u.len() {
+            assert(v[j] == u[j]);
+            assert(u[j].0 < n);
+        }
+    }
+    assert forall|i:int| 0 <= i < after.len() && #[trigger] after[i] is Rebase implies
+        exists|j:int| 0 <= j < v.len() && (#[trigger] v[j]).0 == i by {
+        if i < n {
+            assert(ds[i] is Rebase);
+            let j = choose|j:int| 0 <= j < u.len() && (#[trigger] u[j]).0 == i;
+            assert(v[j] == u[j]);
+        } else {
+            assert(v[u.len() as int].0 == i);
+        }
+    }
+}
+}
+
+/// The decoder is responsible for slot identity and the serialized length of
+/// each decision. No decoder or budget error can publish a partial plan.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall|i:int| 0 <= i < old(entries)@.len() ==>
+        call_requires(inspect, (&(#[trigger] old(entries)@[i]),)),
+    ensures
+        #![verifier::proof_note("Admit exactly the inspected changes within both bounds or leave the journal intact with a witness")]
+        match out {
+            Ok(()) => accepted(old(entries)@, final(entries)@, current, size as nat,
+                budget as nat, limit as nat, inspect),
+            Err(e) => final(entries)@ == old(entries)@ &&
+                refused(old(entries)@,size as nat,budget as nat,limit as nat,inspect,e),
+        },
+))]
+pub(super) fn admit<T, E, F: Fn(&T) -> Result<Change<T>, E>>(
+    entries: &mut Vec<T>,
+    current: T,
+    size: usize,
+    budget: usize,
+    limit: usize,
+    inspect: F,
+) -> Result<(), Refusal<E>> {
+    if entries.len() > limit || size > budget {
+        return Err(Refusal::Full);
+    }
+    let mut remaining = budget - size;
+    let mut retired = None;
+    let mut changes = Vec::new();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost mut ds = Seq::<Change<T>>::empty(); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            entries@ == old(entries)@,
+            i == ds.len() <= entries.len() <= limit,
+            size + cost(ds) + remaining == budget,
+            staged(ds,retired,changes@), inspected(entries@,inspect,ds),
+            forall|j:int| 0 <= j < entries.len() ==> call_requires(inspect,(&(#[trigger] entries@[j]),)),
+        decreases entries.len()-i,
+    ))]
+    while i < entries.len() {
+        let decision = match inspect(&entries[i]) {
+            Ok(c) => c,
+            Err(error) => {
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(call_ensures(inspect,(&entries@[i as int],),Err(error))); }
+                return Err(Refusal::Invalid(error));
+            }
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let next = ds.push(decision);
+            assert(call_ensures(inspect,(&entries@[i as int],),Ok(decision)));
+            assert forall|j:int| 0 <= j < next.len() implies
+                call_ensures(inspect,(&entries@[j],),Ok(#[trigger] next[j])) by {
+                if j < i { assert(next[j] == ds[j]); }
+            }
+            assert(inspected(entries@,inspect,next));
+            assert(next.last() == decision && next.drop_last() =~= ds);
+            assert(cost(next) == cost(ds) + charge(decision));
+            if decision is Retire && retired is Some {
+                assert(ds[retired->Some_0 as int] is Retire);
+                assert(next[retired->Some_0 as int] is Retire);
+                assert(exists|j:int| 0 <= j < next.len()-1 && #[trigger] next[j] is Retire && next.last() is Retire);
+            } else {
+                stage(ds,retired,changes@,decision,i);
+            }
+            ds = next;
+        }
+        let bytes = match decision {
+            Change::Retire => {
+                if retired.is_some() {
+                    return Err(Refusal::Duplicate);
+                }
+                retired = Some(i);
+                0
+            }
+            Change::Keep(n) => n,
+            Change::Rebase(t, n) => {
+                changes.push((i, t));
+                n
+            }
+        };
+        if bytes > remaining {
+            return Err(Refusal::Full);
+        }
+        remaining -= bytes;
+        i += 1;
+    }
+    if retired.is_none() && entries.len() == limit {
+        return Err(Refusal::Full);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(indices(entries.len() as nat,changes@));
+        assert(valid(entries.len() as nat,(current,retired,changes@)));
+    }
+    publish(entries, current, retired, changes);
+    Ok(())
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(

@@ -2,7 +2,7 @@
 
 mod restore;
 
-use self::restore::Restore;
+pub use self::restore::{Restore, WorkerClock};
 use crate::{
     DispatchQueueOutcome, EffectRecovery, FrameLimit, FrameReadOutcome, FramedMessage,
     HostRejection, HostSessionKernel, LIBMCP_HANDOFF_SOCKET_ENV, LIBMCP_RELEASE_CHANNEL_ENV,
@@ -351,7 +351,7 @@ struct Supervisor {
     internal: HashMap<RequestId, InternalRequest>,
     journal: SessionJournal,
     phase: RolloverPhase,
-    next_worker: u64,
+    workers: WorkerClock,
     next_internal: u64,
     next_callback: u64,
     // Set by a failed recovery and kept through retries until activation.
@@ -376,7 +376,7 @@ impl Supervisor {
             internal: HashMap::new(),
             journal: SessionJournal::default(),
             phase: RolloverPhase::None,
-            next_worker: 0,
+            workers: WorkerClock::default(),
             next_internal: 0,
             next_callback: 0,
             retry_at: None,
@@ -434,11 +434,10 @@ impl Supervisor {
         release: Arc<ResidentRelease>,
     ) -> Result<WorkerHandle, SupervisorError> {
         verify_release(&release.manifest)?;
-        self.next_worker = self
-            .next_worker
-            .checked_add(1)
+        let token = self
+            .workers
+            .issue()
             .ok_or_else(|| SupervisorError::Contract("worker identity exhausted".to_owned()))?;
-        let token = self.next_worker;
         let (sender, receiver) = mpsc::channel(WORKER_COMMAND_CAPACITY);
         let (retire, retired) = watch::channel(());
         let mut command = Command::new(release.manifest.executable());

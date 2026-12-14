@@ -3,6 +3,7 @@
 
 mod compaction;
 
+use self::compaction::{Change, Refusal};
 use crate::{FramedMessage, RpcEnvelopeKind, parse_tool_call_meta};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -162,25 +163,17 @@ pub fn record(
     } else {
         request.clone()
     };
-    let selected = slot(&current, key)?;
-    let mut remaining = MAX_BYTES
-        .checked_sub(current.payload().len())
-        .ok_or_else(|| invalid("session journal capacity exhausted"))?;
-    let mut replacement = None;
-    let mut changes = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
+    let selected = slot(&current, key)?.cloned();
+    let size = current.payload().len();
+    compaction::admit(entries, current, size, MAX_BYTES, MAX_ENTRIES, |entry| {
         let same_tool = entry
             .value()
             .pointer("/params/name")
             .and_then(Value::as_str)
             == Some(tool.as_str());
-        if same_tool && slot(entry, key)? == selected {
-            if replacement.replace(index).is_some() {
-                return Err(invalid("session journal contains duplicate slots"));
-            }
-            continue;
+        if same_tool && slot(entry, key)? == selected.as_ref() {
+            return Ok(Change::Retire);
         }
-        let mut size = entry.payload().len();
         if same_tool
             && let Some(selection) = &selection
             && entry
@@ -191,17 +184,14 @@ pub fn record(
                 != Some(&selection.scope)
         {
             let rebased = selection.rebase(entry, None)?;
-            size = rebased.payload().len();
-            changes.push((index, rebased));
+            let size = rebased.payload().len();
+            return Ok(Change::Rebase(rebased, size));
         }
-        remaining = remaining
-            .checked_sub(size)
-            .ok_or_else(|| invalid("session journal capacity exhausted"))?;
-    }
-    if replacement.is_none() && entries.len() >= MAX_ENTRIES {
-        return Err(invalid("session journal capacity exhausted"));
-    }
-
-    compaction::publish(entries, current, replacement, changes);
-    Ok(())
+        Ok(Change::Keep(entry.payload().len()))
+    })
+    .map_err(|reason| match reason {
+        Refusal::Invalid(error) => error,
+        Refusal::Duplicate => invalid("session journal contains duplicate slots"),
+        Refusal::Full => invalid("session journal capacity exhausted"),
+    })
 }

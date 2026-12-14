@@ -20,8 +20,8 @@ translate = ["admits"]
 
 [compaction]
 source = "crates/libmcp/src/journal/compaction.rs"
-verify = ["selection", "restoration", "publish"]
+verify = ["selection", "restoration", "loadable", "admit", "publish"]
 
 [restore]
 source = "crates/libmcp/src/supervisor/restore.rs"
-verify = ["Restore::begin", "Restore::next", "Restore::acknowledge", "Restore::authorizes"]
+verify = ["WorkerClock::issue", "Restore::begin", "Restore::next", "Restore::acknowledge", "Restore::authorizes"]

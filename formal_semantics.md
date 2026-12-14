@@ -790,7 +790,7 @@ An implementation conforms only if it supplies these witnesses.
 | immutable invocation | sealed parsed frame plus stored classification |
 | sequence order | monotone checked counter |
 | dispatch boundary | state transition before first private-pipe write |
-| generation pin | request-ID map names worker incarnation |
+| generation pin | strictly increasing host-local worker tokens, private request ownership and active-token checks |
 | unique authority | one active-generation field changed only by activation |
 | candidate opacity | private IDs, suppressed output, rejected nested calls |
 | terminal uniqueness | pending-map removal and tombstone/late-response rejection |

@@ -26,13 +26,18 @@ assumptions. The following proofs cover parts of that machine.
   both queues and one frame in unbounded integers. Translation checks compare
   both erasures with optimized MIR for this function only.
 - [Journal](../crates/libmcp/src/journal/compaction.rs). Publication on original
-  frame indices implements compaction. For each observable field, the adapter
+  frame indices implements compaction. Admission counts normalized bytes and
+  frames, skips precisely the retired slot and rejects duplicate replacements.
+  A decoder or capacity failure leaves the input intact. Given successful
+  rebases for every retained frame that needed one, all frames meet the loader
+  premise. For each observable field, the adapter
   must identify its writes and show that a rebase or omission cannot change an
   unrelated field. Under those premises the compacted journal has the same
   last writes as the successful history, including under later updates. This
-  does not prove JSON normalization, slot selection, or loader availability.
+  does not prove JSON normalization, measured lengths, slot selection, or loader availability.
 - [Activation](../crates/libmcp/src/supervisor/restore.rs). A cursor accepts
-  one successful acknowledgement at a time for its worker. Authorization
+  one successful acknowledgement at a time for its worker. A host-local clock
+  allocates fresh, nonzero worker tokens and refuses exhaustion. Authorization
   requires the same worker, complete extent, migratable state and no incumbent
   dispatches or callbacks. The supervisor must keep the journal frozen, route
   private IDs correctly and report the real outstanding work.

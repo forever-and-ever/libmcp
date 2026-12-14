@@ -209,7 +209,10 @@ it before returning the result.
 Each successful selection updates the shared scope of that tool's retained
 slots and moves the selected slot to the end. Failed calls change nothing.
 The journal admits at most 32 frames and 1 MiB in total, atomically. Recovery
-replays ordinary requests in order, before admitting new work.
+replays ordinary requests in order, before admitting new work. A host with its own
+startup protocol can use `supervisor::WorkerClock` to identify each incarnation
+and `supervisor::Restore` to consume successful acknowledgements. It must freeze
+the journal for the cursor's lifetime and correlate every private request ID.
 
 Catalog clients that request `_meta["io.libmcp/worker"] = true` receive the
 serving generation, its version, and any rejected successor's generation and

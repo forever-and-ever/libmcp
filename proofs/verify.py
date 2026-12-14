@@ -188,7 +188,7 @@ def prove(
         *flags,
         str(root),
     ]
-    run = subprocess.run(command, check=False, stdout=subprocess.PIPE, text=True)
+    run = subprocess.run(command, check=False, cwd=tmp, stdout=subprocess.PIPE, text=True)
     if run.returncode:
         sys.exit(run.returncode)
     report = json.loads(run.stdout)
