@@ -26,7 +26,7 @@ type Prefix = Seq<Option<Attempt>>;
 enum Receipt {
     Local,
     Kernel,
-    Failure(Refusal),
+    Failure(Refusal<Attempt>),
 }
 
 enum Lane {
@@ -107,7 +107,7 @@ spec fn refused(e: Epoch, s: State) -> bool {
 }
 
 spec fn failure(s: State) -> Receipt {
-    if s.ticket.record is None { Receipt::Failure(Refusal::Unavailable) } else { Receipt::Failure(Refusal::Ambiguous) }
+    if s.ticket.record is None { Receipt::Failure(Refusal::Unavailable) } else { Receipt::Failure(Refusal::Ambiguous(s.ticket.record->Some_0)) }
 }
 
 #[verifier::prophetic]
@@ -135,7 +135,7 @@ spec fn queue_edge(e: Epoch, s: State, q: Prefix, t: State) -> bool {
         false
     } else if refused(e,s) {
         t.work is Abandon && (t.lane matches Lane::Outbox(Receipt::Failure(reason))
-            && call_ensures(abandon,(s.ticket.record,),reason))
+            && call_ensures(abandon::<Attempt>,(s.ticket.record,),reason))
     } else if q.len() > 0 {
         t.lane matches Lane::Waiting(r) && older(e.maximum,q,t.work,r)
             && t.ticket.record == s.ticket.record
@@ -647,7 +647,7 @@ proof fn no_withdrawal(e: Epoch, ex: Execution<State>, i: nat, j: nat)
 
 // A rejected recovery does not wait on an earlier domain probe. The
 // incumbent case is deliberately excluded: rollback reopens its FIFO.
-proof fn refusal(e: Epoch, why: Refusal)
+proof fn refusal(e: Epoch, why: Refusal<Attempt>)
     ensures
         #![verifier::proof_note("Refusal without an incumbent reports uncertainty exactly for previously dispatched work, even behind a held probe")]
         epoch(e).entails(lift_state(|s:State| waiting(e)(s) && refused(e,s)
@@ -669,7 +669,7 @@ proof fn refusal(e: Epoch, why: Refusal)
     assert forall|s:State,t:State| pending(s) && !goal(s) && #[trigger] next(s,t)
         implies goal(t) || (pending(t) && rank(t) <= rank(s)
             && (input(s,t) ==> rank(t) < rank(s))) by {
-        assert(call_requires(abandon,(s.ticket.record,)));
+        assert(call_requires(abandon::<Attempt>,(s.ticket.record,)));
     }
     descend(spec,next,input,pending,goal,rank);
     entails_implies_leads_to(spec,lift_state(p),lift_state(pending));

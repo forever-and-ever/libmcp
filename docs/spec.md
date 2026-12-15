@@ -81,7 +81,17 @@ worker owns fragile runtime dependencies and tool execution.
 
 The generic supervisor owns public stdio and talks to an ordinary full MCP
 server over private stdio. The business executable remains directly runnable;
-managed execution is an adapter around the same binary.
+managed execution is an adapter around the same binary. If standalone
+execution needs crash isolation, the public command can call
+`SupervisorConfig::standalone` with a distinct worker argument vector.
+That supervisor follows atomic replacements of its own executable. On Linux
+it starts recovery from the leased descriptor even if the path now names an
+unusable successor. Other platforms require the accepted image to remain
+available at launch. The installer owns state compatibility without a manifest.
+
+Before the public initialization handshake completes, business requests
+receive `-32002`. They cannot acquire execution authority by waiting in the
+recovery queue. The host answers `ping` locally before catalog discovery.
 
 Continuity means survival of business-worker replacement and release rollover.
 It does not mean survival of host crashes, machine loss, or public transport
@@ -402,6 +412,32 @@ live recovery state. Each event MUST be emitted as one intact JSONL record;
 concurrent writers MUST NOT interleave record bytes. The library does not
 promise that an event has reached stable storage unless a consumer selects an
 explicit flush policy. Rotation and retention remain consumer obligations.
+
+### Observed Workers
+
+An operational tool can declare `ToolEffectContract::observation()` and
+publish its `metadata()` as the tool's `_meta`. This declares a stateless,
+replay-safe read. A worker that needs observations checks
+`SessionReport::worker_generation()` before accepting initialization.
+An incompatible supervisor therefore retains its incumbent during rollover.
+
+The host owns `params._meta["io.libmcp/session"]` on stateless, non-keyed
+tool calls in an observed catalog. It replaces caller-supplied values.
+`SessionReport::retried` reports actual redispatch; only observation tools
+receive the full `SessionReport::from_params`. The worker renders the requested
+view and adds any domain facts. The stamp grants no authority. The original
+frame stays in the kernel. An observation that exceeds the private frame
+limit receives a local error without retiring the worker.
+
+Reports count public dispatches, not private handshakes or restores.
+A worker loss is a session fault, not one fault per interrupted request.
+The host counts promotions separately from same-release recovery. A new
+worker can render a report of its own recovery; during failed recovery the
+ordinary unavailable-session rule applies. An observed server also gets
+bounded completion events in `telemetry.jsonl` under `state_directory(server)`.
+The root comes from the absolute `SERVER_STATE_DIR` override (uppercase,
+with dots and hyphens replaced by underscores), or the server's XDG state
+directory. Neither the client nor the worker supplies a log path.
 
 ## Presentation Guarantees
 

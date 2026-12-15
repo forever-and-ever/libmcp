@@ -378,7 +378,7 @@ pub enum HandoffOutcome {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct BinaryFingerprint {
+pub(crate) struct BinaryFingerprint {
     length_bytes: u64,
     modified: SystemTime,
     #[cfg(unix)]
@@ -831,7 +831,7 @@ fn abort_successor(child: &mut Child) {
     drop(child.wait());
 }
 
-fn validate_server_name(server: &str) -> io::Result<()> {
+pub(crate) fn validate_server_name(server: &str) -> io::Result<()> {
     if server.is_empty()
         || server.len() > 64
         || !server
@@ -865,12 +865,18 @@ fn os_string(value: OsString, field: &str) -> io::Result<String> {
         .map_err(|_| invalid_data(format!("{field} must be UTF-8")))
 }
 
-fn path_contains_target(path: &Path) -> bool {
-    path.components()
-        .any(|component| component.as_os_str() == "target")
+pub(crate) fn path_contains_target(path: &Path) -> bool {
+    path.components().any(|component| {
+        let part = component.as_os_str();
+        part == "target" || part == "cargo-target"
+    }) || ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .any(|target| target.is_absolute() && path.starts_with(target))
 }
 
-fn fingerprint(path: &Path) -> io::Result<BinaryFingerprint> {
+pub(crate) fn fingerprint(path: &Path) -> io::Result<BinaryFingerprint> {
     let metadata = fs::metadata(path)?;
     if !metadata.is_file() {
         return Err(invalid_data("release executable must be a regular file"));
@@ -885,7 +891,7 @@ fn fingerprint(path: &Path) -> io::Result<BinaryFingerprint> {
     })
 }
 
-fn validate_executable(path: &Path) -> io::Result<()> {
+pub(crate) fn validate_executable(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() {
         return Err(permission_denied(

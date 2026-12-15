@@ -51,8 +51,9 @@ assumptions. The following proofs cover parts of that machine.
 - [Routing](../crates/libmcp/src/supervisor/port.rs). Only the owning pipe and
   matching key can release a private reservation. A callback can be forwarded
   once; only an owner flush discharges it. The [fence](../crates/libmcp/src/supervisor/fence.rs)
-  blocks new dispatch while draining or recovering, grants catalog refresh
-  its cut and admits restoration only at quiescence.
+  rejects pre-handshake business requests instead of queueing them,
+  blocks new business dispatch while draining or recovering, grants catalog
+  refresh its cut and admits restoration only at quiescence.
 - [Activation](../crates/libmcp/src/supervisor/restore.rs). A cursor accepts
   one successful acknowledgement at a time for its worker. A host-local clock
   allocates fresh, nonzero identities and refuses exhaustion. Preparation

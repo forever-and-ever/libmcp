@@ -496,6 +496,14 @@ impl OperationalLedger {
         }
     }
 
+    pub(crate) fn bounded_method(&self, method: RpcMethod) -> RpcMethod {
+        if self.methods.len() < 128 || self.methods.contains_key(&method) {
+            method
+        } else {
+            RpcMethod::tools_call()
+        }
+    }
+
     fn live_method_mut(
         &mut self,
         method: &RpcMethod,

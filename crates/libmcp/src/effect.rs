@@ -37,6 +37,7 @@ pub struct ToolEffectContract {
     recovery: EffectRecovery,
     state: SessionStateContract,
     deduplication_key_pointer: Option<String>,
+    observes_session: bool,
 }
 
 impl ToolEffectContract {
@@ -46,7 +47,36 @@ impl ToolEffectContract {
             recovery,
             state,
             deduplication_key_pointer: None,
+            observes_session: false,
         }
+    }
+
+    /// A stateless read of this supervisor's public-session counters.
+    pub fn observation() -> Self {
+        Self {
+            observes_session: true,
+            ..Self::new(EffectRecovery::ReplaySafe, SessionStateContract::Stateless)
+        }
+    }
+
+    /// Private tool metadata for a full MCP worker. The public projection
+    /// strips this entry. Admission validates the same contract as for JSON producers.
+    pub fn metadata(&self) -> Value {
+        let mut contract = serde_json::json!({
+            "recovery": {"kind": self.recovery},
+            "state": self.state
+        });
+        if let Some(key) = self.deduplication_key_pointer() {
+            contract["recovery"]["key"] = Value::String(key.to_owned());
+        }
+        if self.observes_session {
+            contract["observe"] = Value::Bool(true);
+        }
+        serde_json::json!({(META_KEY): contract})
+    }
+
+    pub(crate) const fn observes_session(&self) -> bool {
+        self.observes_session
     }
 
     /// Returns the crash-recovery law.
@@ -83,6 +113,7 @@ impl ToolEffectContract {
 pub struct ToolCatalog {
     public_tools: Vec<Value>,
     contracts: HashMap<ToolName, ToolEffectContract>,
+    observed: bool,
 }
 
 impl ToolCatalog {
@@ -116,8 +147,13 @@ impl ToolCatalog {
 
         Ok(Self {
             public_tools,
+            observed: contracts.values().any(ToolEffectContract::observes_session),
             contracts,
         })
+    }
+
+    pub(crate) const fn observed(&self) -> bool {
+        self.observed
     }
 
     /// Returns the public catalog projection.
@@ -263,10 +299,26 @@ fn parse_contract(object: &Map<String, Value>) -> Result<ToolEffectContract, Eff
         } else {
             None
         };
+        let observes_session = match contract.get("observe") {
+            None | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true))
+                if recovery == EffectRecovery::ReplaySafe
+                    && state == SessionStateContract::Stateless =>
+            {
+                true
+            }
+            _ => {
+                return Err(EffectContractError::InvalidState {
+                    tool: name.to_owned(),
+                    reason: "observation requires a stateless replay-safe read",
+                });
+            }
+        };
         return Ok(ToolEffectContract {
             recovery,
             state,
             deduplication_key_pointer,
+            observes_session,
         });
     }
 
@@ -377,12 +429,12 @@ fn strip_private_contract(tool: &mut Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::{EffectRecovery, SessionStateContract, ToolCatalog};
+    use super::{EffectRecovery, SessionStateContract, ToolCatalog, ToolEffectContract};
     use crate::ToolName;
     use serde_json::json;
 
     #[test]
-    fn catalog_refinement_is_conservative_and_private() {
+    fn catalog_refinement_is_conservative_and_private() -> Result<(), Box<dyn std::error::Error>> {
         // A malformed private declaration cannot fall back to a public hint.
         let corrupt = json!({"tools": [{
             "name": "spend",
@@ -390,7 +442,14 @@ mod tests {
             "_meta": {"io.libmcp/effect": "at_most_once"}
         }]});
         assert!(ToolCatalog::parse(&corrupt).is_err());
+        let mut invalid = ToolEffectContract::observation().metadata();
+        invalid["io.libmcp/effect"]["recovery"]["kind"] = json!("at_most_once");
+        assert!(ToolCatalog::parse(&json!({"tools":[{"name":"spend","_meta":invalid}]})).is_err());
         let result = json!({"tools": [
+            {
+                "name": "health",
+                "_meta": ToolEffectContract::observation().metadata()
+            },
             {
                 "name": "observe",
                 "annotations": {"readOnlyHint": true}
@@ -410,26 +469,17 @@ mod tests {
                 }}
             }
         ]});
-        let catalog = ToolCatalog::parse(&result);
-        assert!(catalog.is_ok());
-        let Ok(catalog) = catalog else { return };
-
-        let observe_name = ToolName::try_new("observe");
-        assert!(observe_name.is_ok());
-        let Ok(observe_name) = observe_name else {
-            return;
-        };
-        let observe = catalog.contract(&observe_name);
+        let catalog = ToolCatalog::parse(&result)?;
+        assert!(catalog.observed());
+        assert_eq!(
+            catalog.contract(&ToolName::try_new("health")?),
+            Some(&ToolEffectContract::observation())
+        );
+        let observe = catalog.contract(&ToolName::try_new("observe")?);
         assert!(observe.is_some_and(|value| value.recovery() == EffectRecovery::ReplaySafe));
-        let spend_name = ToolName::try_new("spend");
-        assert!(spend_name.is_ok());
-        let Ok(spend_name) = spend_name else { return };
-        let spend = catalog.contract(&spend_name);
+        let spend = catalog.contract(&ToolName::try_new("spend")?);
         assert!(spend.is_some_and(|value| value.recovery() == EffectRecovery::AtMostOnce));
-        let bind_name = ToolName::try_new("bind");
-        assert!(bind_name.is_ok());
-        let Ok(bind_name) = bind_name else { return };
-        let bind = catalog.contract(&bind_name);
+        let bind = catalog.contract(&ToolName::try_new("bind")?);
         assert!(bind.is_some_and(|value| matches!(
             value.state(),
             SessionStateContract::Journaled { key } if key == "project"
@@ -440,5 +490,6 @@ mod tests {
                 .iter()
                 .all(|tool| tool.get("_meta").is_none())
         );
+        Ok(())
     }
 }

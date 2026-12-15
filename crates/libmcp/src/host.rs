@@ -871,7 +871,9 @@ impl HostSessionKernel {
     }
 
     /// Retire recovery work in dispatch order without granting another attempt.
-    pub(crate) fn abandon_recovery(&mut self) -> impl Iterator<Item = (RequestId, Refusal)> + '_ {
+    pub(crate) fn abandon_recovery(
+        &mut self,
+    ) -> impl Iterator<Item = (RequestId, Refusal<PendingRequest>)> + '_ {
         if matches!(
             self.session_phase,
             SessionPhase::Cold | SessionPhase::Initializing
@@ -882,8 +884,8 @@ impl HostSessionKernel {
             let RpcEnvelopeKind::Request { id, .. } = frame.classify() else {
                 return None;
             };
-            let prior = self.pending.remove(&id).map(|request| request.attempt);
-            Some((id, fifo::abandon(prior)))
+            let refusal = fifo::abandon(self.pending.remove(&id));
+            Some((id, refusal))
         })
     }
 

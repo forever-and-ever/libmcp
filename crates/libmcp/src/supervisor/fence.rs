@@ -13,6 +13,8 @@ pub(super) enum RolloverPhase {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) enum Route {
+    NotInitialized,
+    Pong,
     Worker,
     Catalog,
     Queue,
@@ -44,14 +46,33 @@ impl RolloverPhase {
                 let list = catalog && method is Some && method->Some_0@ == "tools/list"@;
                 let refresh = list && self is AwaitingCatalogRefresh;
                 let open = active && (self is None || self is AwaitingCatalogRefresh);
-                let eligible = catalog || method is None || method->Some_0@ == "initialize"@;
-                &&& (out is Refresh) == refresh
-                &&& (out is Queue) == (!refresh && (!open || !eligible))
-                &&& (out is Catalog) == (!refresh && open && list)
-                &&& (out is Worker) == (open && eligible && !list)
+                let bootstrap = method is None || method->Some_0@ == "initialize"@ || method->Some_0@ == "ping"@;
+                let admitted = live || bootstrap;
+                let pong = !catalog && method is Some && method->Some_0@ == "ping"@;
+                let eligible = catalog || bootstrap;
+                &&& (out is NotInitialized) == !admitted
+                &&& (out is Refresh) == (admitted && refresh)
+                &&& (out is Pong) == pong
+                &&& (out is Queue) == (admitted && !pong && !refresh && (!open || !eligible))
+                &&& (out is Catalog) == (admitted && !refresh && open && list)
+                &&& (out is Worker) == (admitted && !pong && open && eligible && !list)
+                &&& !live && method is Some && method->Some_0@ == "tools/call"@ ==> out is NotInitialized
             },
     ))]
-    pub(super) fn route(self, active: bool, catalog: bool, method: Option<&str>) -> Route {
+    pub(super) fn route(
+        self,
+        live: bool,
+        active: bool,
+        catalog: bool,
+        method: Option<&str>,
+    ) -> Route {
+        let bootstrap = method.is_none() || method == Some("initialize") || method == Some("ping");
+        if !live && !bootstrap {
+            return Route::NotInitialized;
+        }
+        if !catalog && method == Some("ping") {
+            return Route::Pong;
+        }
         let list = catalog && method == Some("tools/list");
         if list && matches!(self, Self::AwaitingCatalogRefresh) {
             return Route::Refresh;
@@ -62,7 +83,7 @@ impl RolloverPhase {
         if list {
             return Route::Catalog;
         }
-        if !catalog && method.is_some() && method != Some("initialize") {
+        if !catalog && !bootstrap {
             return Route::Queue;
         }
         Route::Worker

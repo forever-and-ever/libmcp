@@ -115,21 +115,20 @@ pub(super) fn take<T>(frames: &mut VecDeque<T>, pending: Option<&mut Attempt>) -
 /// A failed recovery cannot promise "not run" for an earlier dispatch.
 /// Consuming its record leaves no grant behind for a later worker.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(crate) enum Refusal {
+pub(crate) enum Refusal<T> {
     Unavailable,
-    Ambiguous,
+    Ambiguous(T),
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures
         #![verifier::proof_note("Only an invocation with no previous dispatch is refused as unavailable")]
         (out is Unavailable) == (prior is None),
-        (out is Ambiguous) == (prior is Some),
+        prior is Some ==> out == Refusal::Ambiguous(prior->Some_0),
 ))]
-pub(super) const fn abandon(prior: Option<Attempt>) -> Refusal {
-    if prior.is_some() {
-        Refusal::Ambiguous
-    } else {
-        Refusal::Unavailable
+pub(super) fn abandon<T>(prior: Option<T>) -> Refusal<T> {
+    match prior {
+        Some(request) => Refusal::Ambiguous(request),
+        None => Refusal::Unavailable,
     }
 }

@@ -345,6 +345,11 @@ returns the handshake to `Cold`. A completion bit cannot select the success
 or error transition. A custom probe must supply the actual response; until
 then the request remains held.
 
+Admission is a property of the arrival, not of a later dispatch opportunity.
+A business request arriving before `Live` is refused even if another request
+could establish `Live` before a worker would see it. A ping before catalog
+discovery terminates locally, outside the private handshake pipe.
+
 The host patches list-change capabilities it actually implements. It records
 the exact public initialization seed. Each later worker receives an equivalent
 private handshake with host-owned request IDs. Candidate handshake responses
@@ -352,6 +357,21 @@ never escape to the public client. Private response identity is the pair
 (worker incarnation, request ID), not the textual ID alone. A public request
 can use the same ID on another pipe. During initialization and restoration,
 the private pipe cannot simultaneously answer public work.
+
+### Session observations
+
+For an observed worker, let `F` be terminal public invocations and `P`
+the invocation records still owned by the kernel, including the report
+request itself. The observation at dispatch counts the disjoint union
+`F ⊎ P`. The retry total is the sum of charged redispatches over that
+union. Worker loss moves no retained invocation between these sets.
+A terminal reply or refusal moves one obligation from `P` to `F`; an
+undispatched withdrawal belongs to neither. The host folds terminal events
+into an aggregate and projects pending records at observation time. There
+is no second pending table to reconcile. The private report is disposable.
+
+The FIFO proof preserves the exact refused record. Accounting, metadata
+transport and JSONL output are adapter obligations, not temporal theorems.
 
 ### Normal Dispatch
 

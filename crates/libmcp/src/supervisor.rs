@@ -2,13 +2,18 @@
 
 mod fence;
 mod handoff;
+mod observation;
 mod port;
 mod pressure;
+mod program;
 mod restore;
 
 use self::fence::{RolloverPhase, Route};
 use self::handoff::{Cut, Input, Stage, Turn};
+use self::observation::{Completion, Observations};
+pub use self::observation::{SESSION_GENERATION_ENV, SessionReport, state_directory};
 use self::port::{Callback, Port, Reply};
+use self::program::{ResidentRelease, Selection};
 pub use self::restore::{Restore, Serial, Serial as WorkerClock};
 use crate::host::Refusal;
 use crate::{
@@ -16,7 +21,7 @@ use crate::{
     HostRejection, HostSessionKernel, LIBMCP_HANDOFF_SOCKET_ENV, LIBMCP_RELEASE_CHANNEL_ENV,
     LIBMCP_RELEASE_GENERATION_ENV, PendingRequest, ReleaseId, ReleaseManifest, ReplayBudget,
     RequestId, RpcEnvelopeKind, SessionPhase, SessionStateContract, ToolCatalog, journal,
-    load_release, parse_tool_call_meta, verify_release, write_frame,
+    parse_tool_call_meta, verify_release, write_frame,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -27,7 +32,7 @@ use std::{
 use thiserror::Error;
 use tokio::{
     io::{AsyncWrite, BufReader},
-    process::{Child, ChildStdin, Command},
+    process::{Child, ChildStdin},
     sync::{mpsc, watch},
     time::{Instant, interval},
 };
@@ -99,8 +104,7 @@ pub enum RejectionStage {
 #[derive(Clone, Debug)]
 pub struct SupervisorConfig {
     server: String,
-    channel: PathBuf,
-    initial: ReleaseManifest,
+    selection: Selection,
     argument_overrides: Vec<OsString>,
     frame_limit: FrameLimit,
 }
@@ -127,9 +131,33 @@ impl SupervisorConfig {
         verify_release(&initial)?;
         Ok(Self {
             server,
-            channel,
-            initial,
+            selection: Selection::Managed {
+                channel,
+                manifest: Box::new(initial),
+            },
             argument_overrides,
+            frame_limit: FrameLimit::DEFAULT,
+        })
+    }
+
+    /// Supervise this installed executable with the given worker arguments.
+    /// Atomic reinstalls run the same private handshake and drain as managed
+    /// releases. The installer is responsible for state-format compatibility.
+    pub fn standalone(
+        server: impl Into<String>,
+        arguments: Vec<OsString>,
+    ) -> Result<Self, SupervisorError> {
+        let server = server.into();
+        crate::rollout::validate_server_name(&server)?;
+        if std::env::var_os(LIBMCP_HANDOFF_SOCKET_ENV).is_some() {
+            return Err(SupervisorError::Contract(
+                "cannot adopt an application-specific host snapshot".to_owned(),
+            ));
+        }
+        Ok(Self {
+            server,
+            selection: Selection::installed(std::env::current_exe()?)?,
+            argument_overrides: arguments,
             frame_limit: FrameLimit::DEFAULT,
         })
     }
@@ -153,6 +181,9 @@ pub enum SupervisorError {
     /// Public JSON-RPC state contradicted the continuity kernel.
     #[error("public session invariant failed: {0}")]
     Session(#[from] HostRejection),
+    /// Rejected public accounting transition.
+    #[error(transparent)]
+    Metrics(#[from] crate::OperationalMetricError),
     /// JSON serialization failed inside a host-owned protocol message.
     #[error(transparent)]
     Json(#[from] serde_json::Error),
@@ -172,31 +203,6 @@ enum Event {
     CallbackFlushed { token: u64, id: RequestId },
     WorkerFrame { token: u64, payload: Vec<u8> },
     WorkerGone { token: u64, detail: String },
-}
-
-// The worker and its recovery target share one lease. Neither retirement
-// nor a gap between loss and respawn makes the executable collectible.
-#[derive(Debug)]
-struct ResidentRelease {
-    manifest: ReleaseManifest,
-    #[cfg(unix)]
-    _lease: std::fs::File,
-}
-
-impl ResidentRelease {
-    fn acquire(manifest: ReleaseManifest) -> io::Result<Arc<Self>> {
-        #[cfg(unix)]
-        let lease = {
-            let file = crate::rollout::open_owned_regular(manifest.executable())?;
-            file.try_lock_shared()?;
-            file
-        };
-        Ok(Arc::new(Self {
-            manifest,
-            #[cfg(unix)]
-            _lease: lease,
-        }))
-    }
 }
 
 #[derive(Debug)]
@@ -311,6 +317,7 @@ struct SessionJournal {
 struct Supervisor {
     config: SupervisorConfig,
     kernel: HostSessionKernel,
+    observations: Observations,
     active: Option<WorkerHandle>,
     candidate: Option<Candidate>,
     published_catalog: Option<ToolCatalog>,
@@ -334,6 +341,7 @@ impl Supervisor {
         let mut supervisor = Self {
             config: config.clone(),
             kernel: HostSessionKernel::cold(),
+            observations: Observations::new(),
             active: None,
             candidate: None,
             published_catalog: None,
@@ -343,7 +351,7 @@ impl Supervisor {
             next_internal: Serial::default(),
             next_callback: Serial::default(),
             retry_at: None,
-            recovery_release: ResidentRelease::acquire(config.initial)?,
+            recovery_release: ResidentRelease::acquire(config.selection)?,
             rejected_generation: None,
             events,
         };
@@ -437,23 +445,23 @@ impl Supervisor {
         &mut self,
         release: Arc<ResidentRelease>,
     ) -> Result<WorkerHandle, SupervisorError> {
-        verify_release(&release.manifest)?;
+        let mut command = release.command()?;
         let token = self
             .workers
             .issue()
             .ok_or_else(|| SupervisorError::Contract("worker identity exhausted".to_owned()))?;
         let (sender, receiver) = mpsc::channel(WORKER_COMMAND_CAPACITY);
         let (retire, retired) = watch::channel(());
-        let mut command = Command::new(release.manifest.executable());
+
         #[cfg(unix)]
         let _process_group = command.process_group(0);
         let child = command
-            .args(release.manifest.arguments())
             .args(&self.config.argument_overrides)
             .env_remove(LIBMCP_RELEASE_CHANNEL_ENV)
             .env_remove(LIBMCP_RELEASE_GENERATION_ENV)
             .env_remove(LIBMCP_HANDOFF_SOCKET_ENV)
             .env(journal::SELECTION_ENV, "1")
+            .env(SESSION_GENERATION_ENV, token.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -524,6 +532,7 @@ impl Supervisor {
             RpcEnvelopeKind::Notification { ref method }
                 if method.is_initialized_notification() =>
             {
+                self.observations.local(method.clone())?;
                 let token = self.active_token();
                 if let Err(error) = self.send_active(frame.payload().to_vec()) {
                     return self
@@ -545,11 +554,33 @@ impl Supervisor {
             RpcEnvelopeKind::Notification { .. } => None,
         };
         let route = self.phase().route(
+            self.kernel.session_phase() == SessionPhase::Live,
             self.active.is_some(),
             self.published_catalog.is_some(),
             method.as_ref().map(crate::RpcMethod::as_str),
         );
         match route {
+            Route::NotInitialized | Route::Pong => {
+                let RpcEnvelopeKind::Request { id, .. } = frame.envelope() else {
+                    return Err(SupervisorError::Contract(
+                        "rejected a non-request before initialization".to_owned(),
+                    ));
+                };
+                if self.kernel.owns_request(id) {
+                    return self
+                        .reject_client_id(Some(id), HostRejection::DuplicateRequestId, stdout)
+                        .await;
+                }
+                let response = if matches!(route, Route::Pong) {
+                    json!({"jsonrpc": "2.0", "id": id.to_json_value(), "result": {}})
+                } else {
+                    json!({
+                        "jsonrpc": "2.0", "id": id.to_json_value(),
+                        "error": {"code": -32002, "message": "Complete initialize and notifications/initialized before sending requests."},
+                    })
+                };
+                return write_value(stdout, &response, self.config.frame_limit).await;
+            }
             Route::Queue => return self.queue_or_reject(frame, stdout).await,
             Route::Refresh | Route::Catalog => {
                 if let RpcEnvelopeKind::Request { id, .. } = frame.envelope()
@@ -567,18 +598,65 @@ impl Supervisor {
             }
             Route::Worker => {}
         }
-        if let Some(method) = method {
-            let replay = self.classify_request(&frame, &method);
-            if let Err(rejection) =
-                self.kernel
-                    .begin_request_dispatch(&frame, replay, PENDING_CAPACITY)
-            {
-                return self.reject_client_frame(&frame, rejection, stdout).await;
+        self.dispatch_fresh(&frame, stdout).await?;
+        Ok(())
+    }
+
+    async fn dispatch_fresh<W: AsyncWrite + Unpin>(
+        &mut self,
+        frame: &FramedMessage,
+        stdout: &mut W,
+    ) -> Result<bool, SupervisorError> {
+        match frame.envelope() {
+            RpcEnvelopeKind::Request { method, .. } => {
+                let replay = self.classify_request(frame, method);
+                if let Err(rejection) =
+                    self.kernel
+                        .begin_request_dispatch(frame, replay, PENDING_CAPACITY)
+                {
+                    self.reject_client_frame(frame, rejection, stdout).await?;
+                    return Ok(true);
+                }
+            }
+            RpcEnvelopeKind::Notification { .. } => {}
+            RpcEnvelopeKind::Response { .. } => {
+                return Err(SupervisorError::Contract(
+                    "callback response entered the worker queue".to_owned(),
+                ));
             }
         }
-        self.send_active_or_recover(frame.payload().to_vec(), stdout)
-            .await?;
-        Ok(())
+        self.send_invocation(frame, stdout).await
+    }
+
+    async fn send_invocation<W: AsyncWrite + Unpin>(
+        &mut self,
+        frame: &FramedMessage,
+        stdout: &mut W,
+    ) -> Result<bool, SupervisorError> {
+        let payload = self.dispatch_payload(frame)?;
+        if payload.len() <= self.config.frame_limit.get() {
+            return self.send_active_or_recover(payload, stdout).await;
+        }
+        // A report may grow a legal public request past the private bound.
+        // Refuse it locally, without losing a healthy worker or other calls.
+        let RpcEnvelopeKind::Request { id, .. } = frame.envelope() else {
+            return Err(SupervisorError::Contract(
+                "oversized private notification".to_owned(),
+            ));
+        };
+        let reply = FramedMessage::parse(serialize(&json!({
+            "jsonrpc":"2.0", "id":id.to_json_value(),
+            "error":{"code":-32602, "message":"Leave space for the session report in the frame."}
+        }))?)
+        .map_err(|e| SupervisorError::Contract(e.to_string()))?;
+        let completed = self.kernel.complete_response(&reply)?;
+        self.observations.complete(
+            self.published_catalog.as_ref(),
+            completed.request(),
+            Completion::Refused,
+        )?;
+        write_frame(stdout, reply.payload(), self.config.frame_limit).await?;
+        Ok(true)
     }
 
     async fn handle_worker_payload<W>(
@@ -642,7 +720,17 @@ impl Supervisor {
                             .await;
                     }
                 };
-                if journal::successful(&frame)
+                let success = journal::successful(&frame);
+                self.observations.complete(
+                    self.published_catalog.as_ref(),
+                    completed.request(),
+                    if success {
+                        Completion::Success
+                    } else {
+                        Completion::Error
+                    },
+                )?;
+                if success
                     && let Err(error) = self.record_session_transition(completed.request(), &frame)
                 {
                     self.journal.pinned = true;
@@ -738,6 +826,7 @@ impl Supervisor {
                 if let Some(active) = self.active.as_mut() {
                     active.catalog = Some(catalog.clone());
                 }
+                self.observations.publish(&self.config.server, &catalog);
                 self.published_catalog = Some(catalog);
                 self.flush_queue(stdout).await
             }
@@ -894,7 +983,7 @@ impl Supervisor {
                         return self.fail_recovery(stdout).await;
                     }
                     self.report_rejection(
-                        candidate.worker.release.manifest.generation().clone(),
+                        candidate.worker.release.image.generation().clone(),
                         failure,
                         stdout,
                     )
@@ -951,6 +1040,11 @@ impl Supervisor {
         worker: WorkerHandle,
         stdout: &mut W,
     ) -> Result<(), SupervisorError> {
+        self.observations
+            .replace(worker.port.token(), self.active.is_some())?;
+        if let Some(catalog) = &worker.catalog {
+            self.observations.publish(&self.config.server, catalog);
+        }
         self.published_catalog.clone_from(&worker.catalog);
         self.recovery_release = worker.release.clone();
         let incumbent = self.active.replace(worker);
@@ -965,7 +1059,7 @@ impl Supervisor {
             eprintln!(
                 "libmcp: {}: activated generation {}",
                 self.config.server,
-                active.release.manifest.generation()
+                active.release.image.generation()
             );
         }
         self.resume_active(stdout).await
@@ -1009,9 +1103,10 @@ impl Supervisor {
     where
         W: AsyncWrite + Unpin,
     {
-        if token.is_none() || self.active_token() != token {
+        let Some(token) = token.filter(|t| self.active_token() == Some(*t)) else {
             return Ok(());
-        }
+        };
+        self.observations.loss(token)?;
         self.active = None;
         if let Some(candidate) = self.candidate.take() {
             candidate.worker.kill();
@@ -1021,6 +1116,11 @@ impl Supervisor {
             queue_capacity: QUEUE_CAPACITY,
         });
         for rejected in outcome.rejected {
+            self.observations.complete(
+                self.published_catalog.as_ref(),
+                &rejected.request,
+                Completion::Lost,
+            )?;
             let response = rpc_error(&rejected.request_id, rejected.reason);
             write_value(stdout, &response, self.config.frame_limit).await?;
         }
@@ -1038,6 +1138,7 @@ impl Supervisor {
             self.kernel.session_phase(),
             SessionPhase::Cold | SessionPhase::Initializing
         ) {
+            self.observations.replace(worker.port.token(), false)?;
             self.active = Some(worker);
             self.retry_at = None;
             return self.flush_queue(stdout).await;
@@ -1091,8 +1192,8 @@ impl Supervisor {
         {
             return Ok(());
         }
-        let release = match load_release(&self.config.channel, &self.config.server) {
-            Ok(release) => release,
+        let release = match self.config.selection.observe() {
+            Ok(release) => release.clone(),
             Err(error) => {
                 eprintln!(
                     "libmcp: {}: channel observation rejected: {error}",
@@ -1104,7 +1205,7 @@ impl Supervisor {
         let Some(active) = self.active.as_ref() else {
             return Ok(());
         };
-        if release.generation() == active.release.manifest.generation() {
+        if release.generation() == active.release.image.generation() {
             if self.rejected_generation.take().is_some() && self.needs_identity_refresh() {
                 self.notify_catalog_change(stdout).await?;
             }
@@ -1116,7 +1217,7 @@ impl Supervisor {
         {
             return Ok(());
         }
-        if !release.state().accepts(active.release.manifest.state()) {
+        if !release.accepts(&active.release.image) {
             eprintln!(
                 "libmcp: {}: generation {} cannot read incumbent state",
                 self.config.server,
@@ -1150,7 +1251,7 @@ impl Supervisor {
         eprintln!(
             "libmcp: {}: preparing generation {}",
             self.config.server,
-            worker.release.manifest.generation()
+            worker.release.image.generation()
         );
         self.candidate = Some(Candidate {
             worker,
@@ -1230,7 +1331,14 @@ impl Supervisor {
         for (id, reason) in self.kernel.abandon_recovery() {
             let response = match reason {
                 Refusal::Unavailable => session_unavailable(&id),
-                Refusal::Ambiguous => rpc_error(&id, HostRejection::AmbiguousOutcome),
+                Refusal::Ambiguous(request) => {
+                    self.observations.complete(
+                        self.published_catalog.as_ref(),
+                        &request,
+                        Completion::Lost,
+                    )?;
+                    rpc_error(&id, HostRejection::AmbiguousOutcome)
+                }
             };
             write_value(stdout, &response, self.config.frame_limit).await?;
         }
@@ -1301,49 +1409,22 @@ impl Supervisor {
         W: AsyncWrite + Unpin,
     {
         while self.phase() == RolloverPhase::None && self.active.is_some() {
-            match self.kernel.pop_next_dispatch()? {
-                DispatchQueueOutcome::Replay(frame) => {
-                    if !self
-                        .send_active_or_recover(frame.payload().to_vec(), stdout)
-                        .await?
-                    {
-                        break;
-                    }
-                }
+            let serving = match self.kernel.pop_next_dispatch()? {
+                DispatchQueueOutcome::Replay(frame) => self.send_invocation(&frame, stdout).await?,
                 DispatchQueueOutcome::ClientFrame(frame) => {
                     if matches!(
-                        frame.classify(),
-                        RpcEnvelopeKind::Request { ref method, .. } if method.as_str() == "tools/list"
+                        frame.envelope(),
+                        RpcEnvelopeKind::Request { method, .. } if method.as_str() == "tools/list"
                     ) {
                         self.reply_catalog(&frame, stdout).await?;
                         continue;
                     }
-                    match frame.classify() {
-                        RpcEnvelopeKind::Request { ref method, .. } => {
-                            let replay = self.classify_request(&frame, method);
-                            if let Err(rejection) =
-                                self.kernel
-                                    .begin_request_dispatch(&frame, replay, PENDING_CAPACITY)
-                            {
-                                self.reject_client_frame(&frame, rejection, stdout).await?;
-                                continue;
-                            }
-                        }
-                        RpcEnvelopeKind::Notification { .. } => {}
-                        RpcEnvelopeKind::Response { .. } => {
-                            return Err(SupervisorError::Contract(
-                                "callback response entered the worker queue".to_owned(),
-                            ));
-                        }
-                    }
-                    if !self
-                        .send_active_or_recover(frame.payload().to_vec(), stdout)
-                        .await?
-                    {
-                        break;
-                    }
+                    self.dispatch_fresh(&frame, stdout).await?
                 }
                 DispatchQueueOutcome::HeldForProbe { .. } | DispatchQueueOutcome::Empty => break,
+            };
+            if !serving {
+                break;
             }
         }
         Ok(())
@@ -1373,7 +1454,7 @@ impl Supervisor {
     where
         W: AsyncWrite + Unpin,
     {
-        let RpcEnvelopeKind::Request { id, .. } = request.classify() else {
+        let RpcEnvelopeKind::Request { id, method } = request.classify() else {
             return Err(SupervisorError::Contract(
                 "catalog reply target is not a request".to_owned(),
             ));
@@ -1382,6 +1463,9 @@ impl Supervisor {
             .published_catalog
             .as_ref()
             .ok_or_else(|| SupervisorError::Contract("public catalog is absent".to_owned()))?;
+        if catalog.observed() {
+            self.observations.local(method)?;
+        }
         let mut response = json!({
             "jsonrpc": "2.0",
             "id": id.to_json_value(),
@@ -1392,7 +1476,7 @@ impl Supervisor {
         {
             self.observe_worker = true;
             response["result"]["_meta"][WORKER_IDENTITY] = serde_json::to_value(WorkerIdentity {
-                generation: active.release.manifest.generation().clone(),
+                generation: active.release.image.generation().clone(),
                 version: active.version.clone(),
                 rejected: self.rejected_generation.clone(),
             })?;

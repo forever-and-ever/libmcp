@@ -44,8 +44,12 @@ recovery never confers replay authority; exact downstream conformance tests
 exercise churn, probe barriers, bounds, snapshots, and initialization.
 
 `run_supervised` owns public stdio and proxies an ordinary full MCP executable
-over private stdio. The worker remains directly runnable without a release
-depot. Custom transports may compose the lower-level kernel.
+over private stdio. A standalone command can call
+`run_supervised(SupervisorConfig::standalone(server, worker_args)?)` to
+supervise its own worker entry point. A managed launcher uses that worker
+entry point directly, so only one supervisor owns the session. Workers
+can [read the host's counters](docs/spec.md#observed-workers) without
+owning recovery. Custom transports may compose the lower-level kernel.
 Private input and output progress independently; pending frame reads survive
 concurrent writes. Worker retirement bypasses the bounded command mailbox and
 interrupts blocked I/O before reaping the process tree.
