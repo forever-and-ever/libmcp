@@ -1,9 +1,9 @@
 # Production proofs
 
 Run `python3 proofs/verify.py` from the workspace root. The ordinary
-`python3 check.py` gate includes it. Install [verus-1337](https://github.com/forever-and-ever/verus-1337/blob/de8ca4c3668950dff442bdaf203f70030135b74a/FORK.md#build-and-run)
+`python3 check.py` gate includes it. Install [upstream Verus](https://github.com/verus-lang/verus)
 at [the pinned revision](verus-rev) with its vstd and Z3. Name the launcher
-`verus-1337` on PATH. The active Rust compiler must match the fork.
+`verus` on PATH. Its Rust toolchain must match the active compiler.
 [Foundry](../scripts/check-source) builds that distribution in its Linux source job.
 Fetch the isolated proof dependency once per lock change:
 
@@ -20,7 +20,7 @@ and standalone servers need neither a verifier nor this package.
 [History](history.rs) lifts one-step simulation over a labelled relation to any
 finite prefix. A producer can establish a consumer's premise on the shared
 events. Equal abstract states stay equal under any common continuation. See
-[the abstract machine](../formal_semantics.md) for the observers and progress
+[the abstract machine](../semantics.md) for the observers and progress
 assumptions. The following proofs cover parts of that machine.
 
 - [Authority](../crates/libmcp/src/effect/recovery.rs). The generic host
@@ -36,8 +36,8 @@ assumptions. The following proofs cover parts of that machine.
   and probe result for the right invocation and attempt. Capsule validation
   cannot authenticate a past probe.
 - [Backlog](../crates/libmcp/src/host/backlog.rs). Admission agrees with adding
-  both queues and one frame in unbounded integers. Translation checks compare
-  both erasures with optimized MIR for this function only.
+  both queues and one frame in unbounded integers. The proof covers the source
+  function, not its compiled representation.
 - [Journal](../crates/libmcp/src/journal/compaction.rs). Publication on original
   frame indices implements compaction. Admission counts normalized bytes and
   frames, skips precisely the retired slot and rejects duplicate replacements.
@@ -72,11 +72,11 @@ assumptions. The following proofs cover parts of that machine.
 The temporal library imports Verus-TLA definitions and rules into the same
 untrusted Verus root as the production modules. The [explorer](time/explore.rs)
 uses ordinary Rust, not a translated model. Its isolated [Cargo lock](time/Cargo.lock)
-selects the same [verus-1337 temporal package](https://github.com/forever-and-ever/verus-1337/tree/dbb1599a3c666d6193cb132b9bdd71aee904a67b/temporal)
+selects the same [verus-1337 temporal package](https://github.com/forever-and-ever/verus-1337/tree/e2c800057a8b9d15d32ee56e861b378819096f0c/temporal)
 for proof and search. This is a library pin, independent of the compiler pin.
 No second hand-maintained TLA+ machine is involved.
 
-Read [the obligations and environmental premises](../formal_semantics.md#liveness)
+Read [the obligations and environmental premises](../semantics.md#liveness)
 from the outside in:
 
 - [Service](time/service.rs) follows one invocation through a worker decision,
@@ -116,9 +116,8 @@ compiler, Verus, vstd models, Z3 and these representation boundaries.
 ## Adding an obligation
 
 Register each production module and its labelled obligations in
-[proofs.toml](../proofs.toml). Use `translate` for modules that can also
-compile in isolation without ghost configuration and fit the fork's MIR
-fragment. The gate checks whole-root success, exact labelled targets, verifier
+[proofs.toml](../proofs.toml). The gate requires a nonempty root
+`semantics.md` and checks whole-root success, exact labelled targets, verifier
 depfiles and inclusion in a locked all-feature Cargo check. File inclusion does
 not establish reachability. Challenge the property with a bad edit that fails
 its postcondition. Changing the formula while keeping its label needs review.
@@ -136,5 +135,5 @@ The gate takes the source and obligations together from the owner's
 `proofs.toml`, never a caller's copy of the proof or a sibling checkout.
 Other shared packages keep that manifest beside their package's `Cargo.toml`.
 Imports are direct: list each required module explicitly.
-Only libmcp's own gate imports the temporal workspace. The generated roots
-supply module paths, the library's required reexports and verifier configuration.
+Only libmcp's own gate imports the temporal workspace. The generated root
+supplies module paths, the library's required reexports and verifier configuration.

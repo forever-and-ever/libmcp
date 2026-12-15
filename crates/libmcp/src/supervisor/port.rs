@@ -132,7 +132,9 @@ impl<I> Callback<I> {
             match *old(self) { Callback::Waiting(id) => out == Some(id), Callback::Flushing => out is None },
     ))]
     pub(super) fn begin(&mut self) -> Option<I> {
-        match std::mem::replace(self, Self::Flushing) {
+        let mut previous = Self::Flushing;
+        std::mem::swap(self, &mut previous);
+        match previous {
             Self::Waiting(id) => Some(id),
             Self::Flushing => None,
         }

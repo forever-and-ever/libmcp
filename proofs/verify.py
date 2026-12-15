@@ -10,7 +10,7 @@ import tempfile
 import tomllib
 from functools import cache
 from pathlib import Path
-from typing import NotRequired, TypedDict
+from typing import TypedDict
 
 HERE = Path(__file__).resolve().parent
 ROOT = Path.cwd()
@@ -19,7 +19,7 @@ HISTORY = {"history::refine", "history::handoff", "history::resume"}
 
 TIME = HERE / "time"
 CLOCK = TIME / "Cargo.toml"
-FORK = "https://github.com/forever-and-ever/verus-1337.git"
+COMPANION = "https://github.com/forever-and-ever/verus-1337.git"
 TEMPORAL = {
     "temporal": ("progress::descend", "lasso::certify", "check::validate"),
     "compose": ("after", "through"),
@@ -57,7 +57,6 @@ GHOST = re.compile(
 class Target(TypedDict):
     source: str
     verify: list[str]
-    translate: NotRequired[list[str]]
 
 
 @cache
@@ -97,12 +96,11 @@ def resolve(name: str, spec: dict) -> tuple[Path, Target]:
                 sys.exit("The proof runner and libmcp must be the same checkout")
             root = HERE.parent
         spec = tomllib.loads((root / "proofs.toml").read_text())[name]
-    if spec.keys() - {"source", "verify", "translate"} or not spec.get("verify"):
+    if spec.keys() - {"source", "verify"} or not spec.get("verify"):
         sys.exit(f"Invalid verification target: {name}")
     return root, Target(
         source=spec["source"],
         verify=spec["verify"],
-        translate=spec.get("translate", []),
     )
 
 
@@ -144,7 +142,7 @@ def production(roots: set[Path]) -> set[Path]:
 
 def toolchain() -> str:
     if any(os.getenv(k) for k in ("VERUS_Z3_PATH", "VERUS_EXTRA_ARGS", "VERUS_ROOT")):
-        sys.exit("Use the pinned verus-1337 distribution without overrides")
+        sys.exit("Use the pinned upstream Verus distribution without overrides")
     rust = subprocess.check_output(["rustc", "-Vv"], text=True)
     fields = dict(line.split(": ", 1) for line in rust.splitlines() if ": " in line)
     expected = fields["release"] + "-" + fields["host"]
@@ -155,7 +153,7 @@ def temporal_root() -> Path:
     """Import proof sources only from the explorer's exact locked Git package."""
     dependency = tomllib.loads(CLOCK.read_text())["dependencies"]["verus-temporal"]
     rev = dependency["rev"]
-    if dependency.get("git") != FORK or not re.fullmatch("[0-9a-f]{40}", rev):
+    if dependency.get("git") != COMPANION or not re.fullmatch("[0-9a-f]{40}", rev):
         sys.exit("Expected a full verus-1337 Git revision")
     packages = json.loads(
         subprocess.check_output(
@@ -174,12 +172,19 @@ def temporal_root() -> Path:
         Path(p["manifest_path"]).resolve().parent
         for p in packages
         if p["name"] == "verus-temporal"
-        and p["source"] == f"git+{FORK}?rev={rev}#{rev}"
+        and p["source"] == f"git+{COMPANION}?rev={rev}#{rev}"
     ]
     if len(matches) != 1:
         sys.exit("Expected one pinned verus-temporal package")
-    print(f"verus-temporal {rev[:8]} (library source and Rust explorer)", flush=True)
-    return matches[0]
+    root = matches[0]
+    if (
+        subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip() != rev
+        or subprocess.check_output(
+            ["git", "status", "--porcelain", "--", ".", "../tools", "../verus-rev"], cwd=root
+        )
+    ):
+        sys.exit(f"Expected a clean companion at {rev}")
+    return root
 
 
 def explore() -> None:
@@ -193,18 +198,14 @@ def explore() -> None:
 
 
 def verify(tmp: Path) -> None:
+    if not (ROOT / "semantics.md").read_text(encoding="utf-8").strip():
+        sys.exit("Expected a nonempty semantics.md at the project root")
     manifest = tomllib.loads((ROOT / "proofs.toml").read_text())
     targets = {name: resolve(name, spec) for name, spec in manifest.items()}
     if not targets:
         sys.exit("No production proof targets")
     compiler = toolchain()
-    compiled = set()
-    for plain in (False, True):
-        group = {
-            k: v for k, v in targets.items() if bool(v[1].get("translate")) == plain
-        }
-        if group:
-            compiled.update(prove(tmp, compiler, group, plain))
+    compiled = prove(tmp, compiler, targets)
     missing = compiled - production({root for root, _ in targets.values()})
     if missing:
         sys.exit(f"Verified sources absent from Cargo: {missing}")
@@ -213,15 +214,15 @@ def verify(tmp: Path) -> None:
 
 
 def prove(
-    tmp: Path, compiler: str, targets: dict[str, tuple[Path, Target]], plain: bool
+    tmp: Path, compiler: str, targets: dict[str, tuple[Path, Target]]
 ) -> set[Path]:
-    modules = {} if plain else {"history": HERE / "history.rs"}
-    required = set() if plain else set(HISTORY)
+    modules = {"history": HERE / "history.rs"}
+    required = set(HISTORY)
     nested = set()
     exports = ""
     # Consumers inherit history and the production targets they select, never
     # the supervisor's temporal workspace or a second verifier distribution.
-    if not plain and ROOT == HERE.parent:
+    if ROOT == HERE.parent:
         library = temporal_root()
         for name, labels in TEMPORAL.items():
             modules[name] = (
@@ -230,7 +231,6 @@ def prove(
             required.update(f"{name}::{label}" for label in labels)
         nested = {library / f"{name}.rs" for name in LIBRARY}
         exports = "pub use temporal::{action, defs, rules, state_machine};\n"
-    translate = []
     for name, (base, entry) in targets.items():
         source = (base / entry["source"]).resolve()
         if not name.isidentifier() or name in modules:
@@ -244,9 +244,8 @@ def prove(
             sys.exit(f"Unexpected ghost selection: {source}")
         modules[name] = source
         required.update(f"{name}::{symbol}" for symbol in entry["verify"])
-        translate.extend(f"{name}::{symbol}" for symbol in entry.get("translate", []))
-    if len(set(modules.values())) != len(modules) or not set(translate) <= required:
-        sys.exit("Duplicate module or unlabelled translation target")
+    if len(set(modules.values())) != len(modules):
+        sys.exit("Duplicate production module")
     root = tmp / "service.rs"
     root.write_text(
         "#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene), verus::untrusted)]\n"
@@ -258,11 +257,8 @@ def prove(
         + exports
     )
     deps = tmp / "service.d"
-    flags = ["--check-plain", "-C", "opt-level=3"] if translate else []
-    for target in translate:
-        flags.extend(["--check-translation", target])
     command = [
-        "verus-1337",
+        "verus",
         "--edition=2024",
         "--crate-type=lib",
         "--no-cheating",
@@ -270,7 +266,6 @@ def prove(
         "--triggers-mode",
         "silent",
         f"--emit=dep-info={deps},metadata={tmp / 'service.rmeta'}",
-        *flags,
         str(root),
     ]
     run = subprocess.run(
@@ -286,14 +281,13 @@ def prove(
         or tool["version"].endswith(".dirty")
         or tool["toolchain"].split()[0] != compiler
     ):
-        sys.exit(f"Expected verus-1337 {REVISION} on {compiler}, got {tool}")
+        sys.exit(f"Expected upstream Verus {REVISION} on {compiler}, got {tool}")
     result = report["verification-results"]
     if not (
         result["success"]
         and result["is-verifying-entire-crate"]
         and result["verified"] >= len(required)
         and not result["errors"]
-        and result.get("mir-checks", 0) == 2 * len(translate)
     ):
         sys.exit(f"Incomplete proof: {result}")
     actual = {
@@ -307,8 +301,8 @@ def prove(
     if inputs(deps) != expected:
         sys.exit(f"Unexpected verifier inputs: {inputs(deps) ^ expected}")
     print(
-        f"verus-1337 {REVISION[:8]}: {result['verified']} verified, "
-        f"{len(actual)} labelled, {2 * len(translate)} MIR checks, 0 errors"
+        f"Verus {REVISION[:8]}: {result['verified']} verified, "
+        f"{len(actual)} labelled, 0 errors"
     )
     return {modules[name] for name in targets}
 

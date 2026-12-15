@@ -2,11 +2,12 @@
 
 ## Status
 
-This document defines the abstract machine refined by the supervised MCP
-runtime. It is normative for continuity, effect recovery, and live release
-rollover. `docs/spec.md` states the product contract. This document gives the
-state space, transition relation, laws, proof obligations, and the boundary of
-what can be proved.
+This document defines correctness for the behavior it specifies. It owns
+the abstract machine, continuity, effect recovery and live rollover. It
+incorporates [the product contract](docs/spec.md) for interfaces, presentation,
+deployment and versioning. A proof is evidence for a law under its premises,
+not a replacement for that law. The [proof guide](proofs/README.md) identifies
+the checked transitions and remaining assumptions.
 
 The notation is mathematical but deliberately small. The implementation is not
 a theorem prover. Conformance consists of:

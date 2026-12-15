@@ -11,7 +11,7 @@ name = "explore"
 path = "explore.rs"
 
 [dependencies]
-verus-temporal = { git = "https://github.com/forever-and-ever/verus-1337.git", rev = "dbb1599a3c666d6193cb132b9bdd71aee904a67b" }
+verus-temporal = { git = "https://github.com/forever-and-ever/verus-1337.git", rev = "e2c800057a8b9d15d32ee56e861b378819096f0c" }
 
 [lints.rust]
 unsafe_code = "deny"

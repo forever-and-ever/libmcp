@@ -16,7 +16,6 @@ verify = [
 [backlog]
 source = "crates/libmcp/src/host/backlog.rs"
 verify = ["admits"]
-translate = ["admits"]
 
 [compaction]
 source = "crates/libmcp/src/journal/compaction.rs"

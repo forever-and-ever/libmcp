@@ -2,7 +2,8 @@
 
 ## Status
 
-This document defines the normative contract for `libmcp` `3.0.0`. Every
+This chapter of the [semantics](../semantics.md) states the product contract
+for `libmcp` `3.0.0`. Every
 library-owned `MUST` is a release gate backed by executable conformance
 evidence; consumer-owned `MUST` statements define the boundary the library
 cannot cross without domain or transport knowledge.
@@ -132,7 +133,7 @@ worker owns its outcome, even after a cancellation notification.
 Resolution of a handoff is not a guarantee of promotion. A selected
 candidate needs a timely handshake, a quiet drain and successful restore.
 The host may suppress a rejected generation; eventual replies alone do
-not imply a later selection. See the [progress laws](../formal_semantics.md#liveness).
+not imply a later selection. See the [progress laws](../semantics.md#liveness).
 
 If the incumbent is lost, the first recovery attempt may retain work in the
 bounded queue. If recovery fails, the supervisor terminates that work rather
@@ -611,7 +612,7 @@ release.
 
 `2.2.0` adds the generic supervised full-MCP runtime, private effect contracts,
 session-journal restoration, readiness-gated worker rollover, and the formal
-semantics in `formal_semantics.md`.
+semantics in `semantics.md`.
 
 `3.0.0` makes porcelain encoding complete: tools select and bound content,
 and the renderer never truncates it.

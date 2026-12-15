@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Foundry source jobs start without the verifier. Developer gates stay offline.
+# The proof lock supplies the companion; its stock build must match this gate.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ ${GITHUB_ACTIONS:-} != true ]]; then
@@ -7,34 +7,12 @@ if [[ ${GITHUB_ACTIONS:-} != true ]]; then
 fi
 
 cargo fetch --locked --manifest-path proofs/time/Cargo.toml
-product=$PWD
-revision=$(cat proofs/verus-rev)
-[[ $revision =~ ^[0-9a-f]{40}$ ]]
+companion=$(python3 -B -c '
+from proofs.verify import temporal_root
+print(temporal_root().parent)
+')
+cmp proofs/verus-rev "$companion/verus-rev"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-git init --quiet "$work/fork"
-git -C "$work/fork" fetch --quiet --depth=1 https://github.com/forever-and-ever/verus-1337.git "$revision"
-git -C "$work/fork" checkout --quiet --detach "$revision"
-test "$(git -C "$work/fork" rev-parse HEAD)" = "$revision"
-
-z3="z3-4.16.0-x64-glibc-2.39"
-curl --fail --show-error --silent --location --retry 3 \
-    "https://github.com/Z3Prover/z3/releases/download/z3-4.16.0/$z3.zip" -o "$work/z3.zip"
-echo "7288c49a5bd6dbafd7b0b0d1f65956b91672da24b08f09242919af159be3418e  $work/z3.zip" | sha256sum --check
-
-(
-    cd "$work/fork/source"
-    rustup toolchain install
-    rustup component add rust-src
-    cargo build --locked --release -p rust_verify -p verus -p cargo-verus
-    target=$(cargo metadata --format-version=1 --no-deps | jq -er .target_directory)
-    export VERUS_ROOT="$target/release"
-    unzip -p "$work/z3.zip" "$z3/bin/z3" >"$VERUS_ROOT/z3"
-    chmod +x "$VERUS_ROOT/z3"
-    export VERUS_Z3_PATH="$VERUS_ROOT/z3"
-    # vstd is outside the fork workspace. Its build has an independent lock.
-    cp "$product/proofs/vstd.lock" vstd/Cargo.lock
-    PATH="$VERUS_ROOT:$PATH" cargo verus build --release --locked --manifest-path vstd/Cargo.toml
-    ln -s "$VERUS_ROOT/verus" "$work/verus-1337"
-)
-PATH="$work:$PATH" python3 check.py deep
+"$companion/tools/build-stock" "$work/verus"
+PATH="$work/verus:$PATH" python3 check.py deep

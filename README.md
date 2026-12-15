@@ -21,8 +21,8 @@ operational doctrine, but it is not part of the runtime crate API.
 
 ## Status
 
-`libmcp` has its normative contract in [docs/spec.md](docs/spec.md); the abstract
-machine and [progress laws](formal_semantics.md#liveness) distinguish
+[The semantics](semantics.md) define correctness for `libmcp`. The abstract
+machine and [progress laws](semantics.md#liveness) distinguish
 safety from conditional service. The workspace contains
 `libmcp`, `libmcp-derive`, and `libmcp-testkit`.
 
@@ -62,8 +62,8 @@ no daemon, registry, or release store is required to build or run a consumer.
 
 ## Layout
 
-- `docs/spec.md`: normative design and versioning contract
-- `formal_semantics.md`: abstract machine, laws and environmental premises
+- `docs/spec.md`: interface and versioning chapter of the semantics
+- `semantics.md`: abstract machine, laws and environmental premises
 - `proofs`: Verus checks, temporal proofs and bounded schedule exploration
 - `crates/libmcp`: public library crate
 - `crates/libmcp-derive`: derive macros for projection traits
