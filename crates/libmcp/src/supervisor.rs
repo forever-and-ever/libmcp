@@ -1,12 +1,16 @@
 //! Stable public MCP host with disposable full-MCP business workers.
 
 mod fence;
+mod handoff;
 mod port;
+mod pressure;
 mod restore;
 
 use self::fence::{RolloverPhase, Route};
+use self::handoff::{Cut, Input, Stage, Turn};
 use self::port::{Callback, Port, Reply};
 pub use self::restore::{Restore, Serial, Serial as WorkerClock};
+use crate::host::Refusal;
 use crate::{
     DispatchQueueOutcome, EffectRecovery, FrameLimit, FrameReadOutcome, FramedMessage,
     HostRejection, HostSessionKernel, LIBMCP_HANDOFF_SOCKET_ENV, LIBMCP_RELEASE_CHANNEL_ENV,
@@ -32,10 +36,10 @@ const EVENT_CAPACITY: usize = 64;
 const QUEUE_CAPACITY: usize = 128;
 const CALLBACK_CAPACITY: usize = 128;
 const PENDING_CAPACITY: usize = 128;
-// Every admitted request must fit without waiting for responses to drain.
-// Otherwise a full output event queue can block the worker reader while the
-// host waits on its input mailbox, forming a circular backpressure dependency.
+// The public intake window, not the pending-ID count, bounds command traffic.
+// Notifications also use space. An entire recovery queue must fit at startup.
 const WORKER_COMMAND_CAPACITY: usize = PENDING_CAPACITY + CALLBACK_CAPACITY;
+const _: () = assert!(WORKER_COMMAND_CAPACITY >= QUEUE_CAPACITY + 2);
 const MAX_REPLAY_ATTEMPTS: u8 = 1;
 const CHANNEL_POLL: Duration = Duration::from_millis(500);
 const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -165,10 +169,7 @@ pub fn run_supervised(config: SupervisorConfig) -> Result<(), SupervisorError> {
 
 #[derive(Debug)]
 enum Event {
-    ClientFrame(Vec<u8>),
-    ClientEnd,
     CallbackFlushed { token: u64, id: RequestId },
-    ClientFault(io::Error),
     WorkerFrame { token: u64, payload: Vec<u8> },
     WorkerGone { token: u64, detail: String },
 }
@@ -216,19 +217,20 @@ struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    async fn send(&self, frame: Vec<u8>) -> Result<(), SupervisorError> {
-        self.enqueue(frame, None).await
-    }
-
-    async fn enqueue(
+    fn enqueue(
         &self,
         payload: Vec<u8>,
         callback: Option<RequestId>,
+        queued: usize,
     ) -> Result<(), SupervisorError> {
+        if !pressure::permits(self.sender.capacity(), queued) {
+            return Err(SupervisorError::Contract(
+                "worker command budget exhausted".to_owned(),
+            ));
+        }
         self.sender
-            .send(WorkerInput { payload, callback })
-            .await
-            .map_err(|_| SupervisorError::Contract("worker command channel closed".to_owned()))
+            .try_send(WorkerInput { payload, callback })
+            .map_err(|error| SupervisorError::Contract(format!("worker command channel: {error}")))
     }
 
     fn kill(&self) {
@@ -236,25 +238,10 @@ impl WorkerHandle {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CandidatePurpose {
-    Rollover,
-    Recovery,
-}
-
-#[derive(Debug)]
-enum CandidateStage {
-    Initializing,
-    Catalog,
-    Ready,
-    Restoring,
-}
-
 #[derive(Debug)]
 struct Candidate {
     worker: WorkerHandle,
-    purpose: CandidatePurpose,
-    stage: CandidateStage,
+    stage: Stage,
     deadline: Instant,
 }
 
@@ -311,9 +298,7 @@ impl Drop for ProcessTreeOwner {
 #[derive(Debug)]
 enum InternalAction {
     ActiveCatalog,
-    CandidateInitialize,
-    CandidateCatalog,
-    RestoreJournal(Restore),
+    Candidate,
 }
 
 #[derive(Debug, Default)]
@@ -331,7 +316,6 @@ struct Supervisor {
     published_catalog: Option<ToolCatalog>,
     observe_worker: bool,
     journal: SessionJournal,
-    phase: RolloverPhase,
     workers: WorkerClock,
     next_internal: Serial,
     next_callback: Serial,
@@ -346,7 +330,7 @@ struct Supervisor {
 impl Supervisor {
     async fn start(config: SupervisorConfig) -> Result<(), SupervisorError> {
         let (events, mut receiver) = mpsc::channel(EVENT_CAPACITY);
-        spawn_client_reader(events.clone(), config.frame_limit);
+        let mut stdin = BufReader::new(tokio::io::stdin());
         let mut supervisor = Self {
             config: config.clone(),
             kernel: HostSessionKernel::cold(),
@@ -355,7 +339,6 @@ impl Supervisor {
             published_catalog: None,
             observe_worker: false,
             journal: SessionJournal::default(),
-            phase: RolloverPhase::None,
             workers: WorkerClock::default(),
             next_internal: Serial::default(),
             next_callback: Serial::default(),
@@ -370,44 +353,84 @@ impl Supervisor {
         let mut stdout = tokio::io::stdout();
         let mut ticker = interval(CHANNEL_POLL);
         loop {
-            tokio::select! {
-                event = receiver.recv() => {
-                    let Some(event) = event else {
-                        return Err(SupervisorError::Contract("supervisor event channel closed".to_owned()));
-                    };
-                    match event {
-                        Event::ClientFrame(payload) => {
-                            supervisor.handle_client_payload(payload, &mut stdout).await?;
-                        }
-                        Event::ClientEnd => {
-                            supervisor.shutdown();
-                            return Ok(());
-                        }
-                        Event::ClientFault(error) => {
-                            supervisor.shutdown();
-                            return Err(error.into());
-                        }
-                        Event::WorkerFrame { token, payload } => {
-                            supervisor.handle_worker_payload(token, payload, &mut stdout).await?;
-                        }
-                        Event::CallbackFlushed { token, id } => {
-                            if let Some(active) = &mut supervisor.active
-                                && active.callbacks.get(&id).is_some_and(|route| route.flushed(active.port.token(), token))
-                            {
-                                active.callbacks.remove(&id);
-                                supervisor.try_begin_restore(&mut stdout).await?;
-                            }
-                        }
-                        Event::WorkerGone { token, detail } => {
-                            supervisor.handle_worker_loss(token, &detail, &mut stdout).await?;
-                        }
+            // Keep the same read alive across worker events and timer ticks.
+            // Waiting for a slot inside an event handler would prevent this
+            // loop draining the very output blocking the worker's stdin.
+            let read = crate::read_frame(&mut stdin, supervisor.config.frame_limit);
+            tokio::pin!(read);
+            let frame = loop {
+                tokio::select! {
+                    input = async {
+                        supervisor.intake().await?;
+                        read.as_mut().await.map_err(SupervisorError::from)
+                    } => break input?,
+                    event = receiver.recv() => {
+                        let event = event.ok_or_else(|| SupervisorError::Contract(
+                            "supervisor event channel closed".to_owned()
+                        ))?;
+                        supervisor.worker_event(event, &mut stdout).await?;
                     }
+                    _ = ticker.tick() => supervisor.on_tick(&mut stdout).await?,
                 }
-                _ = ticker.tick() => {
-                    supervisor.on_tick(&mut stdout).await?;
+            };
+            match frame {
+                FrameReadOutcome::Frame(payload) => {
+                    supervisor
+                        .handle_client_payload(payload, &mut stdout)
+                        .await?;
+                }
+                FrameReadOutcome::EndOfStream => {
+                    supervisor.shutdown();
+                    return Ok(());
                 }
             }
         }
+    }
+
+    async fn intake(&self) -> Result<(), SupervisorError> {
+        let Some(active) = &self.active else {
+            return Ok(());
+        };
+        let needed = pressure::window(self.kernel.queued_len(), active.sender.max_capacity())
+            .ok_or_else(|| {
+                SupervisorError::Contract("public queue exceeds worker mailbox".to_owned())
+            })?;
+        // Cancellation releases partial reservations. On closure this branch
+        // waits for the worker's buffered replies and WorkerGone, in that order.
+        if active.sender.is_closed()
+            || (active.sender.capacity() < needed
+                && active.sender.reserve_many(needed).await.is_err())
+        {
+            return std::future::pending().await;
+        }
+        Ok(())
+    }
+
+    async fn worker_event<W: AsyncWrite + Unpin>(
+        &mut self,
+        event: Event,
+        stdout: &mut W,
+    ) -> Result<(), SupervisorError> {
+        match event {
+            Event::WorkerFrame { token, payload } => {
+                self.handle_worker_payload(token, payload, stdout).await?;
+            }
+            Event::CallbackFlushed { token, id } => {
+                if let Some(active) = &mut self.active
+                    && active
+                        .callbacks
+                        .get(&id)
+                        .is_some_and(|route| route.flushed(active.port.token(), token))
+                {
+                    active.callbacks.remove(&id);
+                    self.try_begin_restore(stdout).await?;
+                }
+            }
+            Event::WorkerGone { token, detail } => {
+                self.handle_worker_loss(token, &detail, stdout).await?;
+            }
+        }
+        Ok(())
     }
 
     fn spawn_worker(
@@ -502,12 +525,12 @@ impl Supervisor {
                 if method.is_initialized_notification() =>
             {
                 let token = self.active_token();
-                if let Err(error) = self.send_active(frame.payload().to_vec()).await {
+                if let Err(error) = self.send_active(frame.payload().to_vec()) {
                     return self
                         .handle_worker_loss_by_id(token, &error.to_string(), stdout)
                         .await;
                 }
-                if let Err(error) = self.request_active_catalog().await {
+                if let Err(error) = self.request_active_catalog() {
                     self.handle_worker_loss_by_id(token, &error.to_string(), stdout)
                         .await?;
                 }
@@ -521,7 +544,7 @@ impl Supervisor {
             RpcEnvelopeKind::Request { method, .. } => Some(method),
             RpcEnvelopeKind::Notification { .. } => None,
         };
-        let route = self.phase.route(
+        let route = self.phase().route(
             self.active.is_some(),
             self.published_catalog.is_some(),
             method.as_ref().map(crate::RpcMethod::as_str),
@@ -538,7 +561,7 @@ impl Supervisor {
                 }
                 if matches!(route, Route::Refresh) {
                     self.queue_or_reject(frame, stdout).await?;
-                    return self.begin_drain(stdout).await;
+                    return self.advance_candidate(Input::Refresh, stdout).await;
                 }
                 return self.reply_catalog(&frame, stdout).await;
             }
@@ -718,120 +741,90 @@ impl Supervisor {
                 self.published_catalog = Some(catalog);
                 self.flush_queue(stdout).await
             }
-            InternalAction::CandidateInitialize => {
-                eprintln!("libmcp: {}: candidate initialized", self.config.server);
-                if has_error {
-                    return self
-                        .reject_candidate("candidate rejected initialize", stdout)
-                        .await;
-                }
-                if let Some(candidate) = self.candidate.as_mut() {
-                    candidate.worker.version = worker_version(&frame);
-                }
-                if self.kernel.session_phase() == SessionPhase::AwaitingInitialized {
-                    return self
-                        .activate_candidate(Restore::begin(token, 0), stdout)
-                        .await;
-                }
-                if let Err(error) = self.seed_candidate_catalog().await {
-                    return self.reject_candidate(&error.to_string(), stdout).await;
-                }
-                Ok(())
+            InternalAction::Candidate => {
+                self.candidate_reply(token, frame, has_error, stdout).await
             }
-            InternalAction::CandidateCatalog => {
-                eprintln!("libmcp: {}: candidate catalog received", self.config.server);
-                if has_error {
-                    return self
-                        .reject_candidate("candidate rejected tools/list", stdout)
-                        .await;
+        }
+    }
+
+    async fn candidate_reply<W: AsyncWrite + Unpin>(
+        &mut self,
+        token: u64,
+        frame: FramedMessage,
+        has_error: bool,
+        stdout: &mut W,
+    ) -> Result<(), SupervisorError> {
+        let Some(candidate) = self.candidate.as_mut() else {
+            return Ok(());
+        };
+        let input = match candidate.stage {
+            Stage::Initialize if !has_error => {
+                candidate.worker.version = worker_version(&frame);
+                Input::Initialized {
+                    live: self.kernel.session_phase() != SessionPhase::AwaitingInitialized,
                 }
+            }
+            Stage::Catalog if !has_error => {
                 let catalog = match parse_catalog_response(&frame) {
                     Ok(catalog) => catalog,
                     Err(error) => return self.reject_candidate(&error.to_string(), stdout).await,
                 };
-                let Some(candidate) = self.candidate.as_mut() else {
-                    return Ok(());
+                let same = match self.published_catalog.as_ref() {
+                    Some(active) => active.canonical_bytes()? == catalog.canonical_bytes()?,
+                    // The initial worker can die before publishing its first catalog.
+                    None => true,
                 };
-                candidate.worker.catalog = Some(catalog.clone());
-                candidate.stage = CandidateStage::Ready;
-                candidate.deadline = Instant::now() + CATALOG_REFRESH_GRACE;
-                self.on_candidate_ready(catalog, stdout).await
+                candidate.worker.catalog = Some(catalog);
+                if !same {
+                    self.notify_catalog_change(stdout).await?;
+                }
+                Input::Listed {
+                    same,
+                    refresh: self.kernel.has_queued_method("tools/list", |_| true),
+                }
             }
-            InternalAction::RestoreJournal(cursor) => {
-                let Some(cursor) = cursor.acknowledge(token, journal::successful(&frame)) else {
-                    return self
-                        .reject_candidate("candidate rejected session journal", stdout)
-                        .await;
-                };
-                self.continue_restore(cursor, stdout).await
-            }
-        }
-    }
-
-    async fn on_candidate_ready<W>(
-        &mut self,
-        catalog: ToolCatalog,
-        stdout: &mut W,
-    ) -> Result<(), SupervisorError>
-    where
-        W: AsyncWrite + Unpin,
-    {
-        let same = match self.published_catalog.as_ref() {
-            Some(active) => active.canonical_bytes()? == catalog.canonical_bytes()?,
-            // The initial worker can die before publishing its first catalog.
-            None => true,
+            Stage::Journal(_) => Input::Reply {
+                from: token,
+                accepted: journal::successful(&frame),
+            },
+            _ => Input::Fault,
         };
-        if !same {
-            self.notify_catalog_change(stdout).await?;
-        }
-        let phase =
-            RolloverPhase::fence(same, self.kernel.has_queued_method("tools/list", |_| true));
-        if phase == RolloverPhase::Draining {
-            return self.begin_drain(stdout).await;
-        }
-        self.phase = phase;
-        Ok(())
+        self.advance_candidate(input, stdout).await
     }
 
-    async fn begin_drain<W: AsyncWrite + Unpin>(
-        &mut self,
-        stdout: &mut W,
-    ) -> Result<(), SupervisorError> {
-        let candidate = self.candidate.as_mut().ok_or_else(|| {
-            SupervisorError::Contract("cannot drain without a candidate".to_owned())
-        })?;
-        // Only the attempted handoff expires. The incumbent still owns every
-        // outstanding invocation, even one whose client asked to cancel.
-        candidate.deadline = Instant::now() + DRAIN_TIMEOUT;
-        self.phase = RolloverPhase::Draining;
-        self.try_begin_restore(stdout).await
+    fn phase(&self) -> RolloverPhase {
+        match &self.candidate {
+            Some(candidate) => candidate.stage.phase(self.active.is_some()),
+            None if self.active.is_none() => RolloverPhase::Recovering,
+            None => RolloverPhase::None,
+        }
     }
 
     fn incumbent_busy(&self) -> bool {
         self.kernel.has_in_flight_dispatches() || self.active_callbacks() != 0
     }
 
-    async fn try_begin_restore<W>(&mut self, stdout: &mut W) -> Result<(), SupervisorError>
-    where
-        W: AsyncWrite + Unpin,
-    {
-        let Some(candidate) = self.candidate.as_ref() else {
-            return Ok(());
-        };
-        if !self.phase.freezes(
-            matches!(candidate.stage, CandidateStage::Ready),
+    async fn try_begin_restore<W: AsyncWrite + Unpin>(
+        &mut self,
+        stdout: &mut W,
+    ) -> Result<(), SupervisorError> {
+        if let Some(input) = self.preflight() {
+            self.advance_candidate(input, stdout).await?;
+        }
+        Ok(())
+    }
+
+    fn preflight(&self) -> Option<Input> {
+        let candidate = self.candidate.as_ref()?;
+        if !self.phase().freezes(
+            matches!(candidate.stage, Stage::Drain),
             self.kernel.has_in_flight_dispatches(),
             self.active_callbacks(),
         ) {
-            return Ok(());
+            return None;
         }
         if self.journal.pinned {
-            return self
-                .reject_candidate(
-                    "incumbent session state is not generically migratable",
-                    stdout,
-                )
-                .await;
+            return Some(Input::Fault);
         }
         // Check both streams before sending even the first journal entry.
         // An incarnation of the same release can publish a different contract.
@@ -847,9 +840,7 @@ impl Supervisor {
                 .is_none_or(|meta| preserves(&meta.tool_name, request.frame(), false))
         });
         if !compatible {
-            return self
-                .reject_candidate("incompatible pending replay contract", stdout)
-                .await;
+            return Some(Input::Fault);
         }
         let cursor = Restore::prepare(
             candidate.worker.port.token(),
@@ -862,68 +853,107 @@ impl Supervisor {
                     .is_some_and(|meta| preserves(&meta.tool_name, entry, true))
             },
         );
-        let Some(cursor) = cursor else {
-            return self
-                .reject_candidate("incompatible session replay contract", stdout)
-                .await;
-        };
-        self.continue_restore(cursor, stdout).await
+        Some(cursor.map_or(Input::Fault, Input::Prepared))
     }
 
-    async fn continue_restore<W>(
+    // The cursor lives with the candidate, never in a second pending machine.
+    // Each delivered result consumes one stage. Drain can freeze immediately;
+    // otherwise only a new event or the deadline can advance this candidate.
+    async fn advance_candidate<W: AsyncWrite + Unpin>(
         &mut self,
-        cursor: Restore,
+        mut input: Input,
         stdout: &mut W,
-    ) -> Result<(), SupervisorError>
-    where
-        W: AsyncWrite + Unpin,
-    {
-        let Some(index) = cursor.next() else {
-            return self.activate_candidate(cursor, stdout).await;
-        };
-        let Some(candidate) = self.candidate.as_mut() else {
-            return Ok(());
-        };
-        candidate.stage = CandidateStage::Restoring;
-        candidate.deadline = Instant::now() + CANDIDATE_TIMEOUT;
-        let token = candidate.worker.port.token();
-        let id = self.internal_id(token, "journal", InternalAction::RestoreJournal(cursor))?;
-        let frame = rewrite_id(self.journal.entries[index].value(), &id)?;
-        if let Err(error) = self.send_worker(token, serialize(&frame)?).await {
-            return self.reject_candidate(&error.to_string(), stdout).await;
+    ) -> Result<(), SupervisorError> {
+        while let Some(mut candidate) = self.candidate.take() {
+            let token = candidate.worker.port.token();
+            let cut = Cut {
+                worker: token,
+                length: self.journal.entries.len(),
+                pinned: self.journal.pinned,
+                in_flight: self.kernel.has_in_flight_dispatches(),
+                callbacks: self.active_callbacks(),
+            };
+            let failure = match candidate.stage {
+                Stage::Initialize => RejectionStage::Initialize,
+                Stage::Catalog | Stage::Grace => RejectionStage::Catalog,
+                Stage::Drain | Stage::Journal(_) if cut.in_flight || cut.callbacks != 0 => {
+                    RejectionStage::Drain
+                }
+                Stage::Drain if cut.pinned => RejectionStage::Pinned,
+                Stage::Drain => RejectionStage::Catalog,
+                Stage::Journal(_) => RejectionStage::Restore,
+            };
+            candidate.stage = match candidate.stage.advance(cut, input) {
+                Turn::Reject => {
+                    candidate.worker.kill();
+                    eprintln!(
+                        "libmcp: {}: candidate rejected at {failure:?}",
+                        self.config.server
+                    );
+                    if self.active.is_none() {
+                        return self.fail_recovery(stdout).await;
+                    }
+                    self.report_rejection(
+                        candidate.worker.release.manifest.generation().clone(),
+                        failure,
+                        stdout,
+                    )
+                    .await?;
+                    return self.resume_active(stdout).await;
+                }
+                Turn::Activate => return self.activate_candidate(candidate.worker, stdout).await,
+                Turn::Await(stage) => stage,
+            };
+            candidate.deadline = match candidate.stage {
+                Stage::Initialize | Stage::Catalog => candidate.deadline,
+                Stage::Grace => Instant::now() + CATALOG_REFRESH_GRACE,
+                Stage::Drain => Instant::now() + DRAIN_TIMEOUT,
+                Stage::Journal(_) => Instant::now() + CANDIDATE_TIMEOUT,
+            };
+            let current = self.candidate.insert(candidate);
+            let sent = match &current.stage {
+                Stage::Grace => return Ok(()),
+                Stage::Drain => {
+                    let Some(ready) = self.preflight() else {
+                        return Ok(());
+                    };
+                    input = ready;
+                    continue;
+                }
+                Stage::Catalog => self.seed_candidate_catalog(),
+                Stage::Journal(cursor) => {
+                    let index = cursor.next().ok_or_else(|| {
+                        SupervisorError::Contract("empty journal write".to_owned())
+                    })?;
+                    let id = self.internal_id(token, "journal", InternalAction::Candidate)?;
+                    let frame = rewrite_id(self.journal.entries[index].value(), &id)?;
+                    self.send_worker(token, serialize(&frame)?)
+                }
+                Stage::Initialize => {
+                    return Err(SupervisorError::Contract(
+                        "duplicate private initialize".to_owned(),
+                    ));
+                }
+            };
+            match sent {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    eprintln!("libmcp: {}: {error}", self.config.server);
+                    input = Input::Fault;
+                }
+            }
         }
         Ok(())
     }
 
-    async fn activate_candidate<W>(
+    async fn activate_candidate<W: AsyncWrite + Unpin>(
         &mut self,
-        cursor: Restore,
+        worker: WorkerHandle,
         stdout: &mut W,
-    ) -> Result<(), SupervisorError>
-    where
-        W: AsyncWrite + Unpin,
-    {
-        // An unsolicited callback can arrive while the successor restores its journal.
-        let Some(candidate) = self.candidate.as_ref() else {
-            return Ok(());
-        };
-        if !cursor.authorizes(
-            candidate.worker.port.token(),
-            self.journal.entries.len(),
-            self.journal.pinned,
-            self.kernel.has_in_flight_dispatches(),
-            self.active_callbacks(),
-        ) {
-            return self
-                .reject_candidate("candidate lacks exclusive restored state", stdout)
-                .await;
-        }
-        let Some(candidate) = self.candidate.take() else {
-            return Ok(());
-        };
-        self.published_catalog.clone_from(&candidate.worker.catalog);
-        self.recovery_release = candidate.worker.release.clone();
-        let incumbent = self.active.replace(candidate.worker);
+    ) -> Result<(), SupervisorError> {
+        self.published_catalog.clone_from(&worker.catalog);
+        self.recovery_release = worker.release.clone();
+        let incumbent = self.active.replace(worker);
         if let Some(incumbent) = incumbent {
             incumbent.kill();
             if self.needs_identity_refresh() {
@@ -946,7 +976,6 @@ impl Supervisor {
         &mut self,
         stdout: &mut W,
     ) -> Result<(), SupervisorError> {
-        self.phase = RolloverPhase::None;
         self.retry_at = None;
         self.flush_queue(stdout).await
     }
@@ -987,7 +1016,6 @@ impl Supervisor {
         if let Some(candidate) = self.candidate.take() {
             candidate.worker.kill();
         }
-        self.phase = RolloverPhase::Recovering;
         let outcome = self.kernel.requeue_pending_for_replay(ReplayBudget {
             max_attempts: MAX_REPLAY_ATTEMPTS,
             queue_capacity: QUEUE_CAPACITY,
@@ -1011,18 +1039,16 @@ impl Supervisor {
             SessionPhase::Cold | SessionPhase::Initializing
         ) {
             self.active = Some(worker);
-            self.phase = RolloverPhase::None;
             self.retry_at = None;
             return self.flush_queue(stdout).await;
         }
         let token = worker.port.token();
         self.candidate = Some(Candidate {
             worker,
-            purpose: CandidatePurpose::Recovery,
-            stage: CandidateStage::Initializing,
+            stage: Stage::Initialize,
             deadline: Instant::now() + CANDIDATE_TIMEOUT,
         });
-        if let Err(error) = self.seed_candidate_initialize(token).await {
+        if let Err(error) = self.seed_candidate_initialize(token) {
             if let Some(candidate) = self.candidate.take() {
                 candidate.worker.kill();
             }
@@ -1038,19 +1064,9 @@ impl Supervisor {
         if let Some(candidate) = self.candidate.as_ref()
             && Instant::now() >= candidate.deadline
         {
-            if matches!(candidate.stage, CandidateStage::Ready)
-                && self.phase == RolloverPhase::AwaitingCatalogRefresh
-            {
-                eprintln!(
-                    "libmcp: {}: client did not refresh catalog; draining with authoritative successor catalog",
-                    self.config.server
-                );
-                return self.begin_drain(stdout).await;
-            }
-            self.reject_candidate("candidate deadline expired", stdout)
-                .await?;
+            self.advance_candidate(Input::Expire, stdout).await?;
         }
-        if self.phase == RolloverPhase::Recovering
+        if self.active.is_none()
             && self.candidate.is_none()
             && self
                 .retry_at
@@ -1068,7 +1084,7 @@ impl Supervisor {
             }
             return Ok(());
         }
-        if self.phase != RolloverPhase::None
+        if self.active.is_none()
             || self.candidate.is_some()
             || self.kernel.session_phase() != SessionPhase::Live
             || self.published_catalog.is_none()
@@ -1138,28 +1154,27 @@ impl Supervisor {
         );
         self.candidate = Some(Candidate {
             worker,
-            purpose: CandidatePurpose::Rollover,
-            stage: CandidateStage::Initializing,
+            stage: Stage::Initialize,
             deadline: Instant::now() + CANDIDATE_TIMEOUT,
         });
-        if let Err(error) = self.seed_candidate_initialize(token).await {
+        if let Err(error) = self.seed_candidate_initialize(token) {
             self.reject_candidate(&error.to_string(), stdout).await?;
         }
         Ok(())
     }
 
-    async fn seed_candidate_initialize(&mut self, token: u64) -> Result<(), SupervisorError> {
+    fn seed_candidate_initialize(&mut self, token: u64) -> Result<(), SupervisorError> {
         let seed = self.kernel.replay_seed()?.ok_or_else(|| {
             SupervisorError::Contract("candidate has no initialization seed".to_owned())
         })?;
-        let id = self.internal_id(token, "initialize", InternalAction::CandidateInitialize)?;
+        let id = self.internal_id(token, "initialize", InternalAction::Candidate)?;
         let initialize = FramedMessage::parse(seed.initialize_request().payload().to_vec())
             .map_err(|error| SupervisorError::Contract(error.to_string()))?;
         let rewritten = rewrite_id(initialize.value(), &id)?;
-        self.send_worker(token, serialize(&rewritten)?).await
+        self.send_worker(token, serialize(&rewritten)?)
     }
 
-    async fn seed_candidate_catalog(&mut self) -> Result<(), SupervisorError> {
+    fn seed_candidate_catalog(&mut self) -> Result<(), SupervisorError> {
         let Some(candidate) = self.candidate.as_mut() else {
             return Ok(());
         };
@@ -1169,21 +1184,20 @@ impl Supervisor {
         let initialized = seed.initialized_notification().ok_or_else(|| {
             SupervisorError::Contract("candidate has no initialized notification".to_owned())
         })?;
-        candidate.worker.send(initialized.to_vec()).await?;
-        candidate.stage = CandidateStage::Catalog;
+        candidate.worker.enqueue(initialized.to_vec(), None, 0)?;
         let token = candidate.worker.port.token();
-        let id = self.internal_id(token, "tools", InternalAction::CandidateCatalog)?;
+        let id = self.internal_id(token, "tools", InternalAction::Candidate)?;
         let request = json!({"jsonrpc": "2.0", "id": id.to_json_value(), "method": "tools/list"});
-        self.send_worker(token, serialize(&request)?).await
+        self.send_worker(token, serialize(&request)?)
     }
 
-    async fn request_active_catalog(&mut self) -> Result<(), SupervisorError> {
+    fn request_active_catalog(&mut self) -> Result<(), SupervisorError> {
         let token = self
             .active_token()
             .ok_or_else(|| SupervisorError::Contract("active worker is absent".to_owned()))?;
         let id = self.internal_id(token, "tools", InternalAction::ActiveCatalog)?;
         let request = json!({"jsonrpc": "2.0", "id": id.to_json_value(), "method": "tools/list"});
-        self.send_active(serialize(&request)?).await
+        self.send_active(serialize(&request)?)
     }
 
     async fn report_rejection<W: AsyncWrite + Unpin>(
@@ -1204,48 +1218,19 @@ impl Supervisor {
         reason: &str,
         stdout: &mut W,
     ) -> Result<(), SupervisorError> {
-        let Some(candidate) = self.candidate.take() else {
-            return Ok(());
-        };
-        candidate.worker.kill();
         eprintln!("libmcp: {}: {reason}", self.config.server);
-        match candidate.purpose {
-            CandidatePurpose::Rollover => {
-                let stage = match candidate.stage {
-                    CandidateStage::Initializing => RejectionStage::Initialize,
-                    CandidateStage::Catalog => RejectionStage::Catalog,
-                    CandidateStage::Ready | CandidateStage::Restoring
-                        if self.phase == RolloverPhase::Draining && self.incumbent_busy() =>
-                    {
-                        RejectionStage::Drain
-                    }
-                    CandidateStage::Ready if self.journal.pinned => RejectionStage::Pinned,
-                    CandidateStage::Ready => RejectionStage::Catalog,
-                    CandidateStage::Restoring => RejectionStage::Restore,
-                };
-                self.report_rejection(
-                    candidate.worker.release.manifest.generation().clone(),
-                    stage,
-                    stdout,
-                )
-                .await?;
-                self.resume_active(stdout).await
-            }
-            CandidatePurpose::Recovery => self.fail_recovery(stdout).await,
-        }
+        self.advance_candidate(Input::Fault, stdout).await
     }
 
     async fn fail_recovery<W: AsyncWrite + Unpin>(
         &mut self,
         stdout: &mut W,
     ) -> Result<(), SupervisorError> {
-        self.phase = RolloverPhase::Recovering;
         self.retry_at = Some(Instant::now() + RECOVERY_BACKOFF);
-        for (id, knowledge) in self.kernel.abandon_recovery() {
-            let response = if knowledge == crate::ExecutionKnowledge::NotDispatched {
-                session_unavailable(&id)
-            } else {
-                rpc_error(&id, HostRejection::AmbiguousOutcome)
+        for (id, reason) in self.kernel.abandon_recovery() {
+            let response = match reason {
+                Refusal::Unavailable => session_unavailable(&id),
+                Refusal::Ambiguous => rpc_error(&id, HostRejection::AmbiguousOutcome),
             };
             write_value(stdout, &response, self.config.frame_limit).await?;
         }
@@ -1315,7 +1300,7 @@ impl Supervisor {
     where
         W: AsyncWrite + Unpin,
     {
-        while self.phase == RolloverPhase::None && self.active.is_some() {
+        while self.phase() == RolloverPhase::None && self.active.is_some() {
             match self.kernel.pop_next_dispatch()? {
                 DispatchQueueOutcome::Replay(frame) => {
                     if !self
@@ -1435,7 +1420,7 @@ impl Supervisor {
         };
         let payload = serialize(&rewrite_id(frame.value(), &original)?)?;
         let token = active.port.token();
-        if let Err(error) = active.enqueue(payload, Some(id.clone())).await {
+        if let Err(error) = active.enqueue(payload, Some(id.clone()), self.kernel.queued_len()) {
             self.handle_worker_loss_by_id(Some(token), &error.to_string(), stdout)
                 .await?;
         }
@@ -1460,7 +1445,7 @@ impl Supervisor {
         if self.kernel.pending_request(&id).is_none() {
             self.kernel.cancel_undispatched(&id);
         } else if let Some(token) = self.active_token()
-            && let Err(error) = self.send_worker(token, frame.payload().to_vec()).await
+            && let Err(error) = self.send_worker(token, frame.payload().to_vec())
         {
             self.handle_worker_loss_by_id(Some(token), &error.to_string(), stdout)
                 .await?;
@@ -1539,12 +1524,12 @@ impl Supervisor {
             .map_or(0, |worker| worker.callbacks.len())
     }
 
-    async fn send_active(&self, frame: Vec<u8>) -> Result<(), SupervisorError> {
+    fn send_active(&self, frame: Vec<u8>) -> Result<(), SupervisorError> {
         let active = self
             .active
             .as_ref()
             .ok_or_else(|| SupervisorError::Contract("active worker is absent".to_owned()))?;
-        active.send(frame).await
+        active.enqueue(frame, None, self.kernel.queued_len())
     }
 
     async fn send_active_or_recover<W>(
@@ -1556,7 +1541,7 @@ impl Supervisor {
         W: AsyncWrite + Unpin,
     {
         let token = self.active_token();
-        match self.send_active(frame).await {
+        match self.send_active(frame) {
             Ok(()) => Ok(true),
             Err(error) => {
                 self.handle_worker_loss_by_id(token, &error.to_string(), stdout)
@@ -1566,16 +1551,16 @@ impl Supervisor {
         }
     }
 
-    async fn send_worker(&self, token: u64, frame: Vec<u8>) -> Result<(), SupervisorError> {
+    fn send_worker(&self, token: u64, frame: Vec<u8>) -> Result<(), SupervisorError> {
         if let Some(active) = self.active.as_ref()
             && active.port.token() == token
         {
-            return active.send(frame).await;
+            return active.enqueue(frame, None, self.kernel.queued_len());
         }
         if let Some(candidate) = self.candidate.as_ref()
             && candidate.worker.port.token() == token
         {
-            return candidate.worker.send(frame).await;
+            return candidate.worker.enqueue(frame, None, 0);
         }
         Err(SupervisorError::Contract(format!(
             "worker {token} is no longer owned"
@@ -1630,29 +1615,6 @@ impl Supervisor {
             candidate.worker.kill();
         }
     }
-}
-
-fn spawn_client_reader(events: mpsc::Sender<Event>, limit: FrameLimit) {
-    let _reader = tokio::spawn(async move {
-        let mut stdin = BufReader::new(tokio::io::stdin());
-        loop {
-            match crate::read_frame(&mut stdin, limit).await {
-                Ok(FrameReadOutcome::Frame(payload)) => {
-                    if events.send(Event::ClientFrame(payload)).await.is_err() {
-                        return;
-                    }
-                }
-                Ok(FrameReadOutcome::EndOfStream) => {
-                    let _sent = events.send(Event::ClientEnd).await;
-                    return;
-                }
-                Err(error) => {
-                    let _sent = events.send(Event::ClientFault(error)).await;
-                    return;
-                }
-            }
-        }
-    });
 }
 
 fn spawn_worker_io(

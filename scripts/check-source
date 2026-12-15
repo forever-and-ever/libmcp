@@ -6,6 +6,7 @@ if [[ ${GITHUB_ACTIONS:-} != true ]]; then
     exec python3 check.py deep
 fi
 
+cargo fetch --locked --manifest-path proofs/time/Cargo.toml
 product=$PWD
 revision=$(cat proofs/verus-rev)
 [[ $revision =~ ^[0-9a-f]{40}$ ]]

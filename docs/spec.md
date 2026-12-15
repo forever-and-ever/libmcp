@@ -119,6 +119,11 @@ when the incumbent is idle. Expiry is not cancellation or replay authority.
 A client may withdraw an undispatched queued request. Once dispatched, the
 worker owns its outcome, even after a cancellation notification.
 
+Resolution of a handoff is not a guarantee of promotion. A selected
+candidate needs a timely handshake, a quiet drain and successful restore.
+The host may suppress a rejected generation; eventual replies alone do
+not imply a later selection. See the [progress laws](../formal_semantics.md#liveness).
+
 If the incumbent is lost, the first recovery attempt may retain work in the
 bounded queue. If recovery fails, the supervisor terminates that work rather
 than keeping clients behind a broken session journal. A dispatched request
@@ -232,6 +237,11 @@ never overrides the replay contract. The library need not know how a
 domain-specific probe obtains evidence, but the kernel MUST require an explicit
 consumer decision before a `ProbeRequired` invocation leaves its held state.
 
+For a held `initialize`, `AlreadyCompleted` alone cannot establish whether the
+handshake succeeded. `resolve_probe` MUST reject that marker without consuming
+the request. Supply the actual success or error to `complete_response`.
+Refused admission and terminal failure release the initialization seed.
+
 Notifications and initialization traffic require explicit protocol-specific
 handling; absence of a public request ID is not evidence that replay is safe.
 
@@ -311,6 +321,13 @@ fail without partially hydrating live state.
 Worker churn MUST NOT mutate public initialization state except through defined
 public-session transitions. Each worker generation performs its own handshake
 without pretending that the public client sent notifications it has not sent.
+
+### Duplex Progress
+
+The host must be able to consume worker output and process deadlines while
+public input is backpressured. Counting pending requests does not bound
+notifications. The stdio supervisor waits for command capacity only on
+the public intake branch, reserving room to flush older queued work.
 
 ## Kernel Mechanisms
 

@@ -22,7 +22,8 @@ operational doctrine, but it is not part of the runtime crate API.
 ## Status
 
 `libmcp` has its normative contract in [docs/spec.md](docs/spec.md); the abstract
-machine and proof sketches are in `formal_semantics.md`. The workspace contains
+machine and [progress laws](formal_semantics.md#liveness) distinguish
+safety from conditional service. The workspace contains
 `libmcp`, `libmcp-derive`, and `libmcp-testkit`.
 
 The [presentation contract](docs/spec.md#presentation-guarantees) separates
@@ -58,7 +59,8 @@ no daemon, registry, or release store is required to build or run a consumer.
 ## Layout
 
 - `docs/spec.md`: normative design and versioning contract
-- `formal_semantics.md`: abstract machine, laws, and proof sketches
+- `formal_semantics.md`: abstract machine, laws and environmental premises
+- `proofs`: Verus checks, temporal proofs and bounded schedule exploration
 - `crates/libmcp`: public library crate
 - `crates/libmcp-derive`: derive macros for projection traits
 - `crates/libmcp-testkit`: shared hardening fixtures and assertions
@@ -67,8 +69,11 @@ no daemon, registry, or release store is required to build or run a consumer.
 
 ## Development
 
-Run the [production proofs](proofs/README.md), formatting, Clippy, tests and documentation checks together:
+Install the [pinned verifier](proofs/README.md) and fetch the proof library
+once per lock change. The deep check runs the proofs, explorer, formatting,
+Clippy, tests and documentation checks:
 
 ```bash
+cargo fetch --locked --manifest-path proofs/time/Cargo.toml
 python3 check.py deep
 ```

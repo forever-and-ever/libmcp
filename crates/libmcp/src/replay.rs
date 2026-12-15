@@ -339,6 +339,15 @@ impl Attempt {
             _ => ExecutionKnowledge::OutcomeUnknown,
         }
     }
+    // These observations discriminate all five phases. In particular a
+    // repeated grant/loss cycle returns to the exact same held attempt.
+    pub(crate) proof fn extensionality(a: Self, b: Self)
+        requires a.count() == b.count(), a.policy() == b.policy(),
+            a.state() == b.state(), a.queue() == b.queue(),
+        ensures a == b,
+    {
+    }
+
     pub(crate) closed spec fn queue(&self) -> Option<RequestDisposition> {
         match self.phase {
             Phase::Armed => Some(RequestDisposition::Replay),

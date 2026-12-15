@@ -5,7 +5,15 @@ Run `python3 proofs/verify.py` from the workspace root. The ordinary
 at [the pinned revision](verus-rev) with its vstd and Z3. Name the launcher
 `verus-1337` on PATH. The active Rust compiler must match the fork.
 [Foundry](../scripts/check-source) builds that distribution in its Linux source job.
-Cargo builds and standalone servers do not require a verifier.
+Fetch the isolated proof dependency once per lock change:
+
+```bash
+cargo fetch --locked --manifest-path proofs/time/Cargo.toml
+python3 proofs/verify.py
+```
+
+The gate then resolves the temporal package offline. Ordinary Cargo builds
+and standalone servers need neither a verifier nor this package.
 
 ## What composes
 
@@ -58,10 +66,51 @@ assumptions. The following proofs cover parts of that machine.
   the first refused charge rules out every longer prefix. Snapshot identity,
   cursor encoding and actual charges are caller obligations.
 
-The proof does not cover every caller, asynchronous scheduling, I/O, allocator
-failure, process death, or liveness. Keep protocol, reexec and crash tests.
-Trust includes the selected compiler, Verus, vstd models, Z3 and the adapters
-between their representations.
+## Temporal proofs
+
+The temporal library imports Verus-TLA definitions and rules into the same
+untrusted Verus root as the production modules. The [explorer](time/explore.rs)
+uses ordinary Rust, not a translated model. Its isolated [Cargo lock](time/Cargo.lock)
+selects the same [verus-1337 temporal package](https://github.com/forever-and-ever/verus-1337/tree/dbb1599a3c666d6193cb132b9bdd71aee904a67b/temporal)
+for proof and search. This is a library pin, independent of the compiler pin.
+No second hand-maintained TLA+ machine is involved.
+
+Read [the obligations and environmental premises](../formal_semantics.md#liveness)
+from the outside in:
+
+- [Service](time/service.rs) follows one invocation through a worker decision,
+  a finite FIFO prefix, the request kernel and one public write or lawful
+  withdrawal. [Composition](time/compose.rs) transports progress along an
+  observation map and across finite interference. A failed recovery without
+  an incumbent discharges the queue even behind a held probe.
+- [Rollover](time/rollover.rs) uses the actual
+  [candidate transition](../crates/libmcp/src/supervisor/handoff.rs).
+  Fair delivery forces a decision. A timely compatible handoff forces
+  activation. Safety separately requires the history of acknowledgements.
+- [Request](time/request.rs) uses the contracts of the mutable attempt,
+  including both ends of the same borrow. [FIFO](../crates/libmcp/src/host/fifo.rs)
+  relates the concrete deque to the classified prefix ahead of a request.
+- [Duplex](time/duplex.rs) checks how [command credits](../crates/libmcp/src/supervisor/pressure.rs)
+  interact with the event queue. The [pipe test](../crates/libmcp-testkit/tests/rollout.rs)
+  exercises concurrent notification streams, where request counts do not
+  bound traffic.
+
+The Verus proofs quantify over executions, with witnesses for both outcomes,
+every journal extent and every replay budget. Lasso certificates check a
+finite prefix and a repeating cycle against the transition and fairness
+laws. They show why missing deadlines, unserviced inputs, revoked grants
+and circular backpressure matter. The separate Rust search checks a finite
+alphabet at lengths 0 through 32. It compares concrete states at merges,
+rejects cutoffs, requires a path to activation and replays adverse cycles.
+A clean search is **not** an unbounded proof.
+
+The trigger for a temporal claim is an observed transition, not arbitrary
+Tokio code. The adapter still owes faithful event labels, worker and request
+identity, a stable journal during restore, correct wakeups and ordering,
+the stated message budgets and the actual output operation. The proofs do
+not verify all callers, the scheduler, process lifecycle, framing, allocator
+or transport. Keep protocol, reexec and crash tests. Trust includes the
+compiler, Verus, vstd models, Z3 and these representation boundaries.
 
 ## Adding an obligation
 
@@ -86,4 +135,5 @@ The gate takes the source and obligations together from the owner's
 `proofs.toml`, never a caller's copy of the proof or a sibling checkout.
 Other shared packages keep that manifest beside their package's `Cargo.toml`.
 Imports are direct: list each required module explicitly.
-The generated roots supply only module paths and verifier configuration.
+Only libmcp's own gate imports the temporal workspace. The generated roots
+supply module paths, the library's required reexports and verifier configuration.

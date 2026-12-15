@@ -37,7 +37,8 @@ otherwise be nondeterministic. Prove admissibility of that label separately:
 making an arbitrary result part of the input does not justify it. At a
 handoff, the producer establishes the consumer's premise for the same label.
 [The finite-history theorems](proofs/history.rs) lift these local obligations
-to every prefix and continuation. They do not assert progress.
+to every prefix and continuation. [Temporal refinement](#liveness) adds
+progress without assuming that a correct finite prefix must grow.
 
 ### Cuts of an observation
 
@@ -329,11 +330,20 @@ false is unavailable.
 
 ### Public Initialization
 
+The public handshake is independent of worker readiness:
+
 ```text
-Cold --accept(initialize)--> Cold
-     --spawn/verify g; private initialize g--> Cold
-     --reply(initialize, patched_capabilities)--> Serving(g)
+Cold --observe initialize--> Cold (reserved)
+     --first dispatch--> Initializing
+     --successful response--> AwaitingInitialized
+     --client notifications/initialized--> Live
 ```
+
+Refusing admission or withdrawing an undispatched initialize releases its
+reservation. An error or exhausted replay removes the pending request and
+returns the handshake to `Cold`. A completion bit cannot select the success
+or error transition. A custom probe must supply the actual response; until
+then the request remains held.
 
 The host patches list-change capabilities it actually implements. It records
 the exact public initialization seed. Each later worker receives an equivalent
@@ -677,59 +687,121 @@ cannot remain after transition completion.
 
 ## Liveness
 
-Safety is unconditional with respect to scheduling; liveness is not. We state
-its premises rather than conceal them.
+An execution is an infinite sequence of observations. A finite run ends
+with idle observations. Each observation carries the input that reached it.
+A projection keeps the same clock: processing another invocation can be an
+idle step for this one. Write `P ~> Q` if, **each** time P holds, Q holds then
+or at some later observation. Both predicates refer to the same obligation,
+not the next use of its public ID.
 
-Assume:
+Weak fairness of an input means that if it remains continuously enabled it
+eventually occurs. It says nothing about the result. A fault or expiry is
+an input. Promotion, completion and rank decrease are conclusions, not fair
+actions. [Composition](proofs/time/compose.rs) uses two laws:
 
-- `A1` the host process and public transport remain alive;
-- `A2` enabled host tasks are fairly scheduled;
-- `A3` process creation, pipe I/O, and channel reads eventually return;
-- `A4` the release channel eventually stops changing long enough to prepare
-  one valid candidate;
-- `A5` a healthy business worker eventually answers every admitted bounded
-  request or terminates;
-- `A6` restart budgets admit a healthy worker after finitely many failures;
-- `A7` every required probe eventually returns a decisive answer;
-- `A8` every generation-pinned invocation or obligation eventually terminates
-  or is lawfully cancelled.
+- A component response discharges a parent obligation if the parent keeps
+  owing it until discharge and its projection satisfies the component's
+  premises while owed.
+- A response law on a suffix suffices for the entire run if earlier steps
+  preserve the obligation or discharge it. No bound on the prefix is needed.
+
+These are conditional theorems about labelled transitions. The host and its
+environment must supply the following facts where the corresponding action
+is needed:
+
+- `A1` The host and public transport survive; submitted public writes succeed.
+- `A2` The host fairly services worker events, ready queue heads, due timers
+  and public writes. Fairness applies to the relevant input, not just to
+  running the process.
+- `A3` Launch, channel observation and the required I/O return or report a
+  fault. The adapter reports worker identities, queue order, deadlines,
+  outstanding work and the frozen journal faithfully.
+- `A4` For a particular release to win there must be an **actual selection**
+  with a timely, compatible service window, as defined in Theorem 11.
+- `A5` An in-flight request eventually gets a response or a loss report.
+- `A6` For queued service there is eventually an epoch without another
+  disruptive queue rebuild. It need not be a successful recovery.
+- `A7` When needed, a domain probe supplies decisive evidence. Eventually
+  grants from such probes stop being revoked before dispatch.
+- `A8` To promote, outstanding work, callback flushes and generation pins
+  must permit the required quiet cut **in time**. Eventual completion alone
+  does not suffice.
+
+These are not wall-clock bounds. A deadline is observed by the event loop.
+The proof does not establish OS scheduling, transport reliability, worker
+health or progress of business code.
 
 ### Theorem 10. Request Termination
 
-Under `A1`–`A7`, every accepted response-bound invocation eventually receives
-one terminal public outcome.
+Under `A1`–`A3`, `A5`, and when needed `A6`–`A7`, an admitted response
+obligation reaches a public result or error, unless lawfully withdrawn
+**before** dispatch. A dispatched invocation reaches exactly one public
+terminal outcome in the model. This is not exactly-once external execution.
 
-**Sketch.** A queued invocation advances under fair scheduling and finite older
-work. A healthy first attempt completes by `A5`. On loss, `AtMostOnce`
-terminates immediately with ambiguity; repeatable or deduplicated work reaches
-a healthy retry by `A6`; probe-required work becomes decidable by `A7` and
-either completes from evidence, retries, or terminates unknown. Bounded budgets
-turn infinite recovery attempts into a terminal operational error. `I4`
-preserves uniqueness.
+[Request](proofs/time/request.rs) counts redispatches in the input history,
+independently of the stored counter. Every prefix respects the configured
+budget. Order attempts first by remaining representable credit, then by
+in flight, held for evidence, granted. Loss of an in-flight attempt either
+decides it or descends within that order. Dispatch consumes one credit.
+A second loss may revoke a grant without spending it. A certified cycle
+alternates decisive evidence with revocation forever; this is why an adapter
+with probes needs the last clause of `A7`. The stock supervisor cannot
+produce a probe policy and needs no such premise.
+
+A terminal kernel decision is not a write. [Service](proofs/time/service.rs)
+connects it to a public write, proves that withdrawal cannot discharge
+dispatched work, and excludes a second write after delivery or withdrawal.
 
 ### Theorem 11. Rollover Progress
 
-Under `A1`–`A5` and `A8`, a selected valid compatible candidate eventually
-becomes active.
+Under `A1`–`A3`, a fairly driven candidacy reaches **promotion or
+rejection**. At this boundary promotion is the decision authorizing the
+host to install the worker. If the incumbent itself dies, its pending
+rollover is abandoned and worker recovery takes over.
 
-**Sketch.** Preparation terminates and yields a ready candidate. Catalog
-refresh either arrives or its finite grace expires. The fence admits no new
-work to the incumbent. The finite pre-fence set and pinned obligations terminate
-by `A5` and `A8`. Bounded state restoration terminates by `A3`. Activation is
-then continuously enabled and occurs by fair scheduling.
+With `A4` and `A8` the selected worker wins. Initialization and catalog
+discovery must succeed before a competing failure or expiry. A changed
+catalog permits either client refresh or grace expiry. Drain must reach
+an unpinned cut with no in-flight dispatches or callbacks, and preflight
+must approve the outstanding contracts and the entire journal. Restore
+must receive timely positive replies from that incarnation with the
+extent frozen and the cut still quiet at activation. Before the public
+initialized notification, an empty quiet session needs only the private
+initialize response.
+
+[Succession](proofs/time/rollover.rs) ranks initialization, catalog, grace
+and drain above every representable journal length. Only after the freeze
+does it count unacknowledged entries. A separate history proof requires
+exactly the owner's successful replies for the frozen extent. A fair
+expiry followed by permanent rejection refutes unconditional promotion;
+idle steps alone refute even resolution without fairness.
 
 ### Theorem 12. Worker-Recovery Progress
 
-Under `A1`–`A7`, worker loss does not permanently prevent later independent
-requests from completing, except where an unresolved earlier probe is required
-to preserve order.
+Under the service premises of Theorem 10, arbitrarily many **finite**
+setbacks cannot strand retained work. While recovery is in progress its
+worker projection satisfies Theorem 11. A successful candidate or rollback
+to a live incumbent releases the FIFO. Only the prefix before a given request
+matters: polling a held head changes nothing; decisive evidence removes it
+or grants replay. Otherwise each dequeue shortens the prefix. Later arrivals
+cannot lengthen it. Once the request reaches the head, its own invocation
+law applies. The base queue does not infer independence across a probe.
 
-**Sketch.** Recovery either starts a healthy worker within budget or closes the
-recovery epoch with explicit errors. Rejected at-most-once invocations leave
-pending state. Replayable work is finite and ordered. A probe blocks only until
-`A7`. The host then returns to serving. Without `A7`, preserving effect order
-and permitting younger dependent work are incompatible; the base machine
-chooses safety.
+Rejection without an incumbent instead drains obligations to explicit errors:
+unavailable for work never dispatched, ambiguous for a possible prior effect.
+Even a held predecessor cannot block this refusal. Repeated failed recoveries
+can therefore deny useful service without denying a terminal response.
+Successful future service still needs a healthy compatible worker.
+
+[Duplex delivery](proofs/time/duplex.rs) checks a prerequisite of fair service.
+An intake reservation covers the queued frames plus the largest public burst
+(the initialized notification and catalog request). Under fair worker polling
+and the mailbox accounting rules, arbitrary later client traffic cannot
+prevent an already enqueued worker event from reaching the host. A fair
+counterexample without the reservation has one notification waiting for
+command space while the worker needs its output drained. The proof assumes
+that non-client handlers do not wait for mailbox space; the supervisor uses
+nonblocking sends and polls worker events and timers independently of intake.
 
 ## Impossibility Boundaries
 
@@ -752,7 +824,7 @@ Suppose an incumbent owns a nonterminating `AtMostOnce`, generation-pinned
 effect. Killing it violates planned effect preservation. Running a successor
 concurrently violates generation seriality or the pin. Waiting violates
 rollover liveness. No protocol satisfies all three. The runtime preserves the
-effect and incumbent; rollover liveness is conditional on `A8`.
+effect and incumbent; promotion requires both `A4` and `A8`.
 
 ### Host Crash Transparency
 

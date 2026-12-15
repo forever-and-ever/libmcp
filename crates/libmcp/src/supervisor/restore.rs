@@ -36,7 +36,7 @@ impl Serial {
 /// Acknowledged prefix of a frozen journal for one worker incarnation.
 /// Move this cursor with the outstanding private request. The owner must
 /// correlate replies, preserve the journal and supply actual admission facts.
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub struct Restore {
     worker: u64,
@@ -50,6 +50,16 @@ impl Restore {
     pub closed spec fn owner(&self) -> u64 { self.worker }
     pub closed spec fn bound(&self) -> int { self.length as int }
     pub closed spec fn prefix(&self) -> int { self.acknowledged as int }
+
+    // Every prefix in the induction domain has a concrete representative.
+    pub(super) proof fn representable(worker: u64, length: usize, i: usize)
+        requires i <= length,
+        ensures exists|r: Self| #[trigger] r.owner() == worker
+            && r.bound() == length && r.prefix() == i,
+    {
+        let r = Self { worker, length, acknowledged: i };
+        assert(r.owner() == worker);
+    }
 }
 }
 
@@ -108,6 +118,13 @@ impl Restore {
             length,
             acknowledged: 0,
         }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures out == (self.owner() == worker && self.bound() == length && self.prefix() == 0),
+    ))]
+    pub(super) const fn starts(&self, worker: u64, length: usize) -> bool {
+        self.worker == worker && self.length == length && self.acknowledged == 0
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>

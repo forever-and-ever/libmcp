@@ -1,0 +1,29 @@
+[workspace]
+
+[package]
+name = "libmcp-temporal"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "explore"
+path = "explore.rs"
+
+[dependencies]
+verus-temporal = { git = "https://github.com/forever-and-ever/verus-1337.git", rev = "dbb1599a3c666d6193cb132b9bdd71aee904a67b" }
+
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(verus_keep_ghost)"] }
+
+[lints.clippy]
+all = { level = "deny", priority = -2 }
+pedantic = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+allow_attributes_without_reason = "deny"

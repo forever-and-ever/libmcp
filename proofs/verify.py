@@ -17,6 +17,32 @@ ROOT = Path.cwd()
 REVISION = (HERE / "verus-rev").read_text().strip()
 HISTORY = {"history::refine", "history::handoff", "history::resume"}
 
+TIME = HERE / "time"
+CLOCK = TIME / "Cargo.toml"
+FORK = "https://github.com/forever-and-ever/verus-1337.git"
+TEMPORAL = {
+    "temporal": ("progress::descend", "lasso::certify", "check::validate"),
+    "compose": ("after", "through"),
+    "duplex": ("funded", "delivery", "cycle"),
+    "rollover": (
+        "authority",
+        "succession",
+        "realizable",
+        "missed_deadline",
+        "idle_forever",
+    ),
+    "request": ("budget", "termination", "supervised", "realizable", "revoked_forever"),
+    "service": (
+        "response",
+        "recovery",
+        "refusal",
+        "once",
+        "no_withdrawal",
+        "realizable",
+    ),
+}
+LIBRARY = ("action", "check", "defs", "lasso", "progress", "rules", "state_machine")
+
 # This convention restricts cfg to proof material, imports and ordinary derives.
 # It does not certify arbitrary macro expansion.
 GHOST = re.compile(
@@ -125,6 +151,47 @@ def toolchain() -> str:
     return expected
 
 
+def temporal_root() -> Path:
+    """Import proof sources only from the explorer's exact locked Git package."""
+    dependency = tomllib.loads(CLOCK.read_text())["dependencies"]["verus-temporal"]
+    rev = dependency["rev"]
+    if dependency.get("git") != FORK or not re.fullmatch("[0-9a-f]{40}", rev):
+        sys.exit("Expected a full verus-1337 Git revision")
+    packages = json.loads(
+        subprocess.check_output(
+            [
+                "cargo",
+                "metadata",
+                "--locked",
+                "--offline",
+                "--format-version=1",
+                "--manifest-path",
+                CLOCK,
+            ]
+        )
+    )["packages"]
+    matches = [
+        Path(p["manifest_path"]).resolve().parent
+        for p in packages
+        if p["name"] == "verus-temporal"
+        and p["source"] == f"git+{FORK}?rev={rev}#{rev}"
+    ]
+    if len(matches) != 1:
+        sys.exit("Expected one pinned verus-temporal package")
+    print(f"verus-temporal {rev[:8]} (library source and Rust explorer)", flush=True)
+    return matches[0]
+
+
+def explore() -> None:
+    common = ["--manifest-path", str(CLOCK), "--locked", "--offline"]
+    subprocess.run(["cargo", "fmt", "--manifest-path", CLOCK, "--check"], check=True)
+    subprocess.run(
+        ["cargo", "clippy", *common, "--all-targets", "--", "-D", "warnings"],
+        check=True,
+    )
+    subprocess.run(["cargo", "run", *common, "--quiet"], check=True)
+
+
 def verify(tmp: Path) -> None:
     manifest = tomllib.loads((ROOT / "proofs.toml").read_text())
     targets = {name: resolve(name, spec) for name, spec in manifest.items()}
@@ -141,6 +208,8 @@ def verify(tmp: Path) -> None:
     missing = compiled - production({root for root, _ in targets.values()})
     if missing:
         sys.exit(f"Verified sources absent from Cargo: {missing}")
+    if ROOT == HERE.parent:
+        explore()
 
 
 def prove(
@@ -148,6 +217,19 @@ def prove(
 ) -> set[Path]:
     modules = {} if plain else {"history": HERE / "history.rs"}
     required = set() if plain else set(HISTORY)
+    nested = set()
+    exports = ""
+    # Consumers inherit history and the production targets they select, never
+    # the supervisor's temporal workspace or a second verifier distribution.
+    if not plain and ROOT == HERE.parent:
+        library = temporal_root()
+        for name, labels in TEMPORAL.items():
+            modules[name] = (
+                library / "mod.rs" if name == "temporal" else TIME / f"{name}.rs"
+            )
+            required.update(f"{name}::{label}" for label in labels)
+        nested = {library / f"{name}.rs" for name in LIBRARY}
+        exports = "pub use temporal::{action, defs, rules, state_machine};\n"
     translate = []
     for name, (base, entry) in targets.items():
         source = (base / entry["source"]).resolve()
@@ -173,6 +255,7 @@ def prove(
             f"#[path = {json.dumps(str(source), ensure_ascii=False)}]\npub mod {name};\n"
             for name, source in modules.items()
         )
+        + exports
     )
     deps = tmp / "service.d"
     flags = ["--check-plain", "-C", "opt-level=3"] if translate else []
@@ -184,11 +267,15 @@ def prove(
         "--crate-type=lib",
         "--no-cheating",
         "--output-json",
+        "--triggers-mode",
+        "silent",
         f"--emit=dep-info={deps},metadata={tmp / 'service.rmeta'}",
         *flags,
         str(root),
     ]
-    run = subprocess.run(command, check=False, cwd=tmp, stdout=subprocess.PIPE, text=True)
+    run = subprocess.run(
+        command, check=False, cwd=tmp, stdout=subprocess.PIPE, text=True
+    )
     if run.returncode:
         sys.exit(run.returncode)
     report = json.loads(run.stdout)
@@ -216,15 +303,14 @@ def prove(
     }
     if required != actual:
         sys.exit(f"Labelled obligations changed: {sorted(actual ^ required)}")
-    if inputs(deps) != {root, *modules.values()}:
-        sys.exit(
-            f"Unexpected verifier inputs: {inputs(deps) ^ {root, *modules.values()}}"
-        )
+    expected = {root, *modules.values(), *nested}
+    if inputs(deps) != expected:
+        sys.exit(f"Unexpected verifier inputs: {inputs(deps) ^ expected}")
     print(
         f"verus-1337 {REVISION[:8]}: {result['verified']} verified, "
         f"{len(actual)} labelled, {2 * len(translate)} MIR checks, 0 errors"
     )
-    return set(modules.values()) - {HERE / "history.rs"}
+    return {modules[name] for name in targets}
 
 
 if __name__ == "__main__":

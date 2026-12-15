@@ -1,6 +1,8 @@
 //! Durable public-session runtime primitives for hardened MCP hosts.
 
 mod backlog;
+mod fifo;
+pub(crate) use fifo::Refusal;
 
 use crate::{
     jsonrpc::{
@@ -486,6 +488,9 @@ impl HostSessionKernel {
                 if self.session_phase != SessionPhase::Cold || self.initialization_seed.is_some() {
                     return Err(HostRejection::InvalidExecutionState);
                 }
+                if self.owns_request(&id) {
+                    return Err(HostRejection::DuplicateRequestId);
+                }
                 self.initialization_seed = Some(InitializationSeed {
                     initialize_request: SeededInitializeRequest {
                         id,
@@ -519,6 +524,7 @@ impl HostSessionKernel {
         queue_capacity: usize,
     ) -> Result<(), HostRejection> {
         if !backlog::admits(0, self.queued_frames.len(), queue_capacity) {
+            self.discard_reservation(&frame);
             return Err(HostRejection::QueueOverflow);
         }
         if let RpcEnvelopeKind::Request { id, .. } = frame.envelope()
@@ -536,33 +542,27 @@ impl HostSessionKernel {
     /// and consumes its attempt. A [`DispatchQueueOutcome::ClientFrame`] has
     /// only been dequeued for routing. A held probe blocks all younger work.
     pub fn pop_next_dispatch(&mut self) -> Result<DispatchQueueOutcome, HostRejection> {
-        let Some(frame) = self.queued_frames.front() else {
-            return Ok(DispatchQueueOutcome::Empty);
-        };
-        let replay = if let RpcEnvelopeKind::Request { id, .. } = frame.classify()
-            && let Some(request) = self.pending.get_mut(&id)
-        {
-            if matches!(
-                request.attempt.scheduled(),
-                Some(RequestDisposition::HoldForProbe)
-            ) {
-                return Ok(DispatchQueueOutcome::HeldForProbe { request_id: id });
+        let pending = match self.queued_frames.front().map(FramedMessage::envelope) {
+            Some(RpcEnvelopeKind::Request { id, .. }) => {
+                self.pending.get_mut(id).map(|request| &mut request.attempt)
             }
-            if !request.attempt.redispatch() {
-                return Err(HostRejection::InvalidExecutionState);
-            }
-            true
-        } else {
-            false
+            _ => None,
         };
-        let frame = self
-            .queued_frames
-            .pop_front()
-            .ok_or(HostRejection::InvalidExecutionState)?;
-        Ok(if replay {
-            DispatchQueueOutcome::Replay(frame)
-        } else {
-            DispatchQueueOutcome::ClientFrame(frame)
+        Ok(match fifo::take(&mut self.queued_frames, pending) {
+            fifo::Shift::Empty => DispatchQueueOutcome::Empty,
+            fifo::Shift::Client(frame) => DispatchQueueOutcome::ClientFrame(frame),
+            fifo::Shift::Replay(frame) => DispatchQueueOutcome::Replay(frame),
+            fifo::Shift::Held => {
+                let Some(RpcEnvelopeKind::Request { id, .. }) =
+                    self.queued_frames.front().map(FramedMessage::envelope)
+                else {
+                    return Err(HostRejection::InvalidExecutionState);
+                };
+                DispatchQueueOutcome::HeldForProbe {
+                    request_id: id.clone(),
+                }
+            }
+            fifo::Shift::Invalid => return Err(HostRejection::InvalidExecutionState),
         })
     }
 
@@ -623,12 +623,14 @@ impl HostSessionKernel {
             return Err(HostRejection::DuplicateRequestId);
         }
         if self.pending.len() >= pending_capacity {
+            self.discard_reservation(frame);
             return Err(HostRejection::PendingCapacityExhausted);
         }
         let sequence = self.next_pending_sequence;
-        let next_pending_sequence = sequence
-            .checked_add(1)
-            .ok_or(HostRejection::InvalidExecutionState)?;
+        let Some(next_pending_sequence) = sequence.checked_add(1) else {
+            self.discard_reservation(frame);
+            return Err(HostRejection::InvalidExecutionState);
+        };
         if method.is_initialize() {
             if self.session_phase != SessionPhase::Cold {
                 return Err(HostRejection::InvalidExecutionState);
@@ -689,8 +691,7 @@ impl HostSessionKernel {
             .ok_or(HostRejection::InvalidExecutionState)?;
         if request.method.is_initialize() {
             if has_error {
-                self.session_phase = SessionPhase::Cold;
-                self.initialization_seed = None;
+                self.reset_handshake();
             } else {
                 self.session_phase = SessionPhase::AwaitingInitialized;
             }
@@ -735,8 +736,7 @@ impl HostSessionKernel {
             );
             if let Some(reason) = reason.or(overflow.then_some(HostRejection::QueueOverflow)) {
                 if request.method.is_initialize() {
-                    self.session_phase = SessionPhase::Cold;
-                    self.initialization_seed = None;
+                    self.reset_handshake();
                 }
                 rejected.push(RejectedReplay {
                     request_id,
@@ -765,7 +765,16 @@ impl HostSessionKernel {
         }
     }
 
+    fn reset_handshake(&mut self) {
+        self.session_phase = SessionPhase::Cold;
+        self.initialization_seed = None;
+    }
+
     /// Applies explicit consumer evidence to a held probe-required request.
+    ///
+    /// A bare completion cannot distinguish a successful handshake from an
+    /// error. For a completed `initialize`, supply the actual response via
+    /// [`Self::complete_response`]. Until then the request stays held.
     pub fn resolve_probe(
         &mut self,
         request_id: &RequestId,
@@ -776,6 +785,9 @@ impl HostSessionKernel {
             .pending
             .get_mut(request_id)
             .ok_or(HostRejection::RequestNotPending)?;
+        if pending.method.is_initialize() && resolution == ProbeResolution::AlreadyCompleted {
+            return Err(HostRejection::InvalidExecutionState);
+        }
         match pending.attempt.recover(Some(resolution), max_attempts) {
             RequestDisposition::Replay => Ok(ProbeResolutionOutcome::ReplayAuthorized {
                 request_id: request_id.clone(),
@@ -791,6 +803,9 @@ impl HostSessionKernel {
                 )))
             }
             RequestDisposition::RejectReplayExhausted => {
+                if pending.method.is_initialize() {
+                    self.reset_handshake();
+                }
                 self.remove_queued_request(request_id);
                 let _removed = self.pending.remove(request_id);
                 Err(HostRejection::ReplayBudgetExhausted)
@@ -827,36 +842,48 @@ impl HostSessionKernel {
         })
     }
 
+    // A refusal releases only the unadmitted handshake. A second copy of
+    // a queued initialize cannot revoke the original's reservation.
+    fn discard_reservation(&mut self, frame: &FramedMessage) {
+        if self.session_phase == SessionPhase::Cold
+            && let Some(seed) = &self.initialization_seed
+            && seed.initialize_request.payload == frame.payload()
+            && !self.queued_request_id(&seed.initialize_request.id)
+        {
+            self.initialization_seed = None;
+        }
+    }
+
     /// Withdraw only work that has never been dispatched. A pending request
     /// can also have a queue entry: that entry owns a recovery disposition.
     pub(crate) fn cancel_undispatched(&mut self, id: &RequestId) {
         if !self.pending.contains_key(id) {
             self.remove_queued_request(id);
+            if self.session_phase == SessionPhase::Cold
+                && self
+                    .initialization_seed
+                    .as_ref()
+                    .is_some_and(|s| s.initialize_request.id == *id)
+            {
+                self.initialization_seed = None;
+            }
         }
     }
 
     /// Retire recovery work in dispatch order without granting another attempt.
-    pub(crate) fn abandon_recovery(
-        &mut self,
-    ) -> impl Iterator<Item = (RequestId, ExecutionKnowledge)> + '_ {
+    pub(crate) fn abandon_recovery(&mut self) -> impl Iterator<Item = (RequestId, Refusal)> + '_ {
         if matches!(
             self.session_phase,
             SessionPhase::Cold | SessionPhase::Initializing
         ) {
-            self.session_phase = SessionPhase::Cold;
-            self.initialization_seed = None;
+            self.reset_handshake();
         }
         self.queued_frames.drain(..).filter_map(|frame| {
             let RpcEnvelopeKind::Request { id, .. } = frame.classify() else {
                 return None;
             };
-            let knowledge = self
-                .pending
-                .remove(&id)
-                .map_or(ExecutionKnowledge::NotDispatched, |request| {
-                    request.execution_knowledge()
-                });
-            Some((id, knowledge))
+            let prior = self.pending.remove(&id).map(|request| request.attempt);
+            Some((id, fifo::abandon(prior)))
         })
     }
 

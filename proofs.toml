@@ -41,3 +41,15 @@ verify = ["partition", "PageSpan::new", "PageSpan::next_offset", "PageSpan::sele
 [port]
 source = "crates/libmcp/src/supervisor/port.rs"
 verify = ["Port::reserve", "Port::receive", "Callback::begin", "Callback::flushed"]
+
+[fifo]
+source = "crates/libmcp/src/host/fifo.rs"
+verify = ["take", "prefix", "abandon"]
+
+[handoff]
+source = "crates/libmcp/src/supervisor/handoff.rs"
+verify = ["Stage::phase", "Stage::advance"]
+
+[pressure]
+source = "crates/libmcp/src/supervisor/pressure.rs"
+verify = ["window", "permits"]

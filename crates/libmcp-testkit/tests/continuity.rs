@@ -221,6 +221,50 @@ fn downstream_public_initialization_never_invents_client_events() -> Result<(), 
     )?;
     let response = response(31)?;
     let mut kernel = HostSessionKernel::cold();
+
+    // Refusing either admission boundary must release the observed reservation.
+    kernel.observe_client_frame(&initialize)?;
+    assert_eq!(
+        kernel.queue_client_frame(initialize.clone(), 0),
+        Err(HostRejection::QueueOverflow)
+    );
+    kernel.observe_client_frame(&initialize)?;
+    assert_eq!(
+        kernel.begin_request_dispatch(&initialize, ReplayContract::Convergent, 0),
+        Err(HostRejection::PendingCapacityExhausted)
+    );
+    let id = RequestId::number(31);
+    for evidence in [
+        ProbeResolution::SafeToReplay,
+        ProbeResolution::AlreadyCompleted,
+    ] {
+        kernel.observe_client_frame(&initialize)?;
+        kernel.begin_request_dispatch(&initialize, ReplayContract::ProbeRequired, 1)?;
+        let loss = kernel.requeue_pending_for_replay(ReplayBudget {
+            max_attempts: 0,
+            queue_capacity: 1,
+        });
+        assert_eq!(loss.held_for_probe, std::slice::from_ref(&id));
+        let outcome = kernel.resolve_probe(&id, evidence, 0);
+        if evidence == ProbeResolution::AlreadyCompleted {
+            assert!(matches!(outcome, Err(HostRejection::InvalidExecutionState)));
+            assert_eq!(kernel.session_phase(), SessionPhase::Initializing);
+            kernel = kernel
+                .snapshot()
+                .restore(SnapshotLimits::try_new(1, 1, 8192, 0)?)?;
+            let error = FramedMessage::parse(
+                br#"{"jsonrpc":"2.0","id":31,"error":{"code":-32603,"message":"refused"}}"#
+                    .to_vec(),
+            )?;
+            kernel.complete_response(&error)?;
+        } else {
+            assert!(matches!(outcome, Err(HostRejection::ReplayBudgetExhausted)));
+        }
+        assert_eq!((kernel.pending_len(), kernel.queued_len()), (0, 0));
+        assert_eq!(kernel.session_phase(), SessionPhase::Cold);
+        assert!(kernel.initialization_seed().is_none());
+    }
+
     kernel.observe_client_frame(&initialize)?;
     let _id = kernel.begin_request_dispatch(&initialize, ReplayContract::Convergent, 1)?;
     assert_eq!(kernel.session_phase(), SessionPhase::Initializing);
